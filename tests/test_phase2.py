@@ -376,23 +376,41 @@ class Phase2SessionLifecycleAndUITests(unittest.TestCase):
 
         with patch("streamlit.file_uploader", return_value=synthetic_upload), patch(
             "services.llm_service.analyze_resume", return_value=mock_analysis
-        ):
+        ) as mock_analyze:
             at = AppTest.from_file("app.py", default_timeout=30).run()
             self.assertFalse(at.exception)
-            # Before analysis: chatbot must NOT appear yet
+            # Wizard starts on Step 1 (Upload) with no manual tabs and gates later steps
+            self.assertEqual(len(at.tabs), 0)
+            self.assertEqual(at.session_state["current_step"], 1)
             self.assertEqual(len(at.chat_input), 0)
 
-            # Enter JD and click Analyze Resume
+            # Attempting to jump to Step 3 before analysis stays gated on Step 1
+            at.session_state["current_step"] = 3
+            at.run()
+            self.assertEqual(at.session_state["current_step"], 1)
+
+            # Enter JD and click Analyze Resume -> auto-advances to Step 2
             at.text_area[0].input(SAMPLE_JD).run()
             analyze_btn = [b for b in at.button if b.label == "Analyze Resume"][0]
             analyze_btn.click().run()
             self.assertFalse(at.exception)
+            self.assertEqual(mock_analyze.call_count, 1)
+            self.assertEqual(at.session_state["current_step"], 2)
 
-            # After analysis: all 4 sections render, including chatbot and proactive suggestion buttons
+            # Step 2: dashboard disclaimer & prominent "Improve My Resume" button appear
+            self.assertTrue(any("not official ATS scores" in c.value for c in at.caption))
+            improve_btn = [b for b in at.button if b.label == "Improve My Resume"][0]
+            improve_btn.click().run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.session_state["current_step"], 3)
+            # Navigating to Step 3 did NOT repeat the Groq analysis API call
+            self.assertEqual(mock_analyze.call_count, 1)
+
+            # Step 3: chatbot & proactive suggestions appear
             self.assertEqual(len(at.chat_input), 1)
             self.assertTrue(any(b.label == "Improve my professional summary" for b in at.button))
 
-            # Simulate pending edit -> Accept -> Undo
+            # Simulate pending edit -> Accept -> stays on Step 3 -> Undo
             at.session_state["resume_state"]["pending_suggestion"] = {
                 "response_type": "edit_proposal",
                 "edit_category": "improve_existing",
@@ -406,6 +424,7 @@ class Phase2SessionLifecycleAndUITests(unittest.TestCase):
             at.run()
             accept_btn = [b for b in at.button if b.label == "Accept Change"][0]
             accept_btn.click().run()
+            self.assertEqual(at.session_state["current_step"], 3)
             self.assertIn(
                 "Backend Software Engineer with 2 years of Python API experience.",
                 at.session_state["resume_state"]["working_resume"],
@@ -413,17 +432,40 @@ class Phase2SessionLifecycleAndUITests(unittest.TestCase):
 
             undo_btn = [b for b in at.button if b.label == "Undo Last Change"][0]
             undo_btn.click().run()
+            self.assertEqual(at.session_state["current_step"], 3)
             self.assertIn(
                 "Software Engineer with 2 years of Python experience.",
                 at.session_state["resume_state"]["working_resume"],
             )
 
-            # Changing Job Description invalidates active analysis and hides assistant until re-analyzed
+            # Navigating Back to Step 2 and Step 1 preserves uploaded resume & JD without API calls
+            [b for b in at.button if b.label == "← Back to Analysis"][0].click().run()
+            self.assertEqual(at.session_state["current_step"], 2)
+            [b for b in at.button if b.label == "← Back to Upload"][0].click().run()
+            self.assertEqual(at.session_state["current_step"], 1)
+            self.assertEqual(at.text_area[0].value, SAMPLE_JD)
+            self.assertEqual(mock_analyze.call_count, 1)
+
+            # Changing Job Description on Step 1 invalidates active analysis and locks Step 2+
             at.text_area[0].input("Completely different Data Scientist role requiring R and PyTorch.").run()
             self.assertFalse(at.exception)
             self.assertIsNone(at.session_state["active_result_key"])
+            self.assertEqual(at.session_state["current_step"], 1)
             self.assertEqual(len(at.chat_input), 0)
             self.assertTrue(len(at.warning) >= 1)
+
+    def test_wizard_stays_on_step1_when_analysis_fails(self) -> None:
+        synthetic_upload = _InMemoryUpload("jordan.docx", test_phase1._build_synthetic_docx_bytes())
+        with patch("streamlit.file_uploader", return_value=synthetic_upload), patch(
+            "services.llm_service.analyze_resume",
+            side_effect=LLMServiceError("Groq service unavailable."),
+        ):
+            at = AppTest.from_file("app.py", default_timeout=30).run()
+            at.text_area[0].input(SAMPLE_JD).run()
+            [b for b in at.button if b.label == "Analyze Resume"][0].click().run()
+            self.assertFalse(at.exception)
+            self.assertEqual(at.session_state["current_step"], 1)
+            self.assertTrue(any("Groq service unavailable." in e.value for e in at.error))
 
     def test_multiple_technical_skills_edits_replace_without_duplication_and_persist_across_reruns(self) -> None:
         import docx as _docx
@@ -451,6 +493,11 @@ class Phase2SessionLifecycleAndUITests(unittest.TestCase):
             at.text_area[0].input(SAMPLE_JD).run()
             [b for b in at.button if b.label == "Analyze Resume"][0].click().run()
             self.assertFalse(at.exception)
+            self.assertEqual(at.session_state["current_step"], 2)
+
+            # Advance from Step 2 (Analysis) to Step 3 (AI Editor)
+            [b for b in at.button if b.label == "Improve My Resume"][0].click().run()
+            self.assertEqual(at.session_state["current_step"], 3)
 
             initial_original = at.session_state["resume_state"]["original_resume"]
 
@@ -504,15 +551,20 @@ class Phase2SessionLifecycleAndUITests(unittest.TestCase):
             self.assertIn("Software engineer with 2 years of Python and SQL experience.", draft_after_edit2)
             # Original uploaded resume never modified
             self.assertEqual(at.session_state["resume_state"]["original_resume"], initial_original)
+            # Still on Step 3 across multiple accepted edits; advance to Step 4 Preview & Download
+            self.assertEqual(at.session_state["current_step"], 3)
+            [b for b in at.button if b.label == "Preview Updated Resume"][0].click().run()
+            self.assertEqual(at.session_state["current_step"], 4)
 
-            # Default ATS-Friendly Template preview includes Edit 2 (and not superseded Edit 1)
+            # Default Updated Resume preview includes Edit 2 (and not superseded Edit 1)
             ats_templates = [m.value for m in at.markdown if "**TECHNICAL SKILLS**" in m.value]
             self.assertEqual(len(ats_templates), 1)
             self.assertIn("Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git", ats_templates[0])
             self.assertNotIn("APIs & Tools: REST APIs, Git", ats_templates[0])
-            # Current Accepted Section Updates renders only the latest update for Technical Skills
-            self.assertEqual(len(at.success), 1)
-            self.assertIn("Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git", at.success[0].value)
+            # Compact Accepted change history renders :green-badge[Accepted] (no oversized green boxes)
+            self.assertTrue(
+                any(":green-badge[Accepted]" in m.value for m in at.markdown)
+            )
 
             # Switch to Side-by-Side Comparison (triggers rerun, tests persistence + highlights)
             at.radio[0].set_value("Side-by-Side Comparison").run()
@@ -698,6 +750,8 @@ class ResumeValidatorAndExportTests(unittest.TestCase):
             at = AppTest.from_file("app.py", default_timeout=30).run()
             at.text_area[0].input(SAMPLE_JD).run()
             [b for b in at.button if b.label == "Analyze Resume"][0].click().run()
+            [b for b in at.button if b.label == "Improve My Resume"][0].click().run()
+            self.assertEqual(at.session_state["current_step"], 3)
 
             # Propose an edit introducing an unverified 55% metric
             at.session_state["resume_state"]["pending_suggestion"] = {

@@ -224,8 +224,12 @@ class OutOfScopeStatePreservationTests(unittest.TestCase):
             at = AppTest.from_file("app.py", default_timeout=30).run()
             at.text_area[0].input(SAMPLE_JD).run()
             [b for b in at.button if b.label == "Analyze Resume"][0].click().run()
+            [b for b in at.button if b.label == "Improve My Resume"][0].click().run()
 
-            self.assertTrue(any("Need more changes? Ask AI" in h.value for h in at.header))
+            self.assertTrue(
+                any("need more changes? ask ai" in h.value.lower() for h in at.header)
+            )
+            self.assertEqual(at.chat_input[0].placeholder, "Ask AI to improve your resume...")
             at.chat_input[0].set_value("Tell me a joke.").run()
 
             self.assertFalse(at.exception)
@@ -269,6 +273,7 @@ class OutOfScopeStatePreservationTests(unittest.TestCase):
             at = AppTest.from_file("app.py", default_timeout=30).run()
             at.text_area[0].input(SAMPLE_JD).run()
             [b for b in at.button if b.label == "Analyze Resume"][0].click().run()
+            [b for b in at.button if b.label == "Improve My Resume"][0].click().run()
 
             # chat_input must be inline inside main (associated with the chatbot section, not floating bottom)
             self.assertEqual(len(at.main.chat_input), 1)
