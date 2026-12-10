@@ -8,7 +8,14 @@ import os
 from typing import Any
 
 from dotenv import load_dotenv
-from openai import APIConnectionError, APIError, AuthenticationError, OpenAI, RateLimitError
+from openai import (
+    APIConnectionError,
+    APIError,
+    AuthenticationError,
+    BadRequestError,
+    OpenAI,
+    RateLimitError,
+)
 
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
@@ -341,6 +348,56 @@ def _get_openai_client(api_key: str, base_url: str | None = None) -> OpenAI:
     return OpenAI(api_key=api_key)
 
 
+def _create_structured_response(
+    api_client: OpenAI,
+    *,
+    model: str,
+    instructions: str,
+    user_prompt: str,
+    is_groq: bool,
+) -> Any:
+    """Call Responses API with strict json_schema and fall back to json_object on json_validate_failed."""
+    request_kwargs: dict[str, Any] = {
+        "model": model,
+        "instructions": instructions,
+        "input": user_prompt,
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "resume_analysis",
+                "strict": True,
+                "schema": ANALYSIS_JSON_SCHEMA,
+            }
+        },
+        "temperature": 0.2,
+        "max_output_tokens": 4096,
+    }
+    if is_groq:
+        request_kwargs["reasoning"] = {"effort": "low"}
+
+    try:
+        return api_client.responses.create(**request_kwargs)
+    except BadRequestError as exc:
+        error_text = str(exc)
+        if "json_validate_failed" not in error_text:
+            raise
+
+        # Some Groq models intermittently fail strict constrained decoding on longer resumes;
+        # retry once in json_object mode with the exact schema embedded in instructions,
+        # then enforce strict validation locally via validate_analysis_payload().
+        fallback_instructions = (
+            f"{instructions}\n\n"
+            "Return ONLY a single valid JSON object matching this exact JSON Schema:\n"
+            f"{json.dumps(ANALYSIS_JSON_SCHEMA)}"
+        )
+        fallback_kwargs = {
+            **request_kwargs,
+            "instructions": fallback_instructions,
+            "text": {"format": {"type": "json_object"}},
+        }
+        return api_client.responses.create(**fallback_kwargs)
+
+
 def analyze_resume(
     resume_text: str,
     job_description: str,
@@ -360,28 +417,23 @@ def analyze_resume(
     if client is not None:
         api_client = client
         selected_model = (model or DEFAULT_MODEL).strip()
+        is_groq = False
         provider_name = "LLM"
     else:
         api_key, base_url, selected_model = _resolve_provider_config(model)
         api_client = _get_openai_client(api_key, base_url)
-        provider_name = "Groq" if (base_url and "groq.com" in base_url) else "OpenAI"
+        is_groq = bool(base_url and "groq.com" in base_url)
+        provider_name = "Groq" if is_groq else "OpenAI"
 
     user_prompt = build_analysis_prompt(resume_text, job_description)
 
     try:
-        response = api_client.responses.create(
+        response = _create_structured_response(
+            api_client,
             model=selected_model,
             instructions=SYSTEM_INSTRUCTIONS,
-            input=user_prompt,
-            text={
-                "format": {
-                    "type": "json_schema",
-                    "name": "resume_analysis",
-                    "strict": True,
-                    "schema": ANALYSIS_JSON_SCHEMA,
-                }
-            },
-            temperature=0.2,
+            user_prompt=user_prompt,
+            is_groq=is_groq,
         )
     except AuthenticationError as exc:
         raise LLMServiceError(

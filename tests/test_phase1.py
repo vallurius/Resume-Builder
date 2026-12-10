@@ -8,6 +8,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
+from openai import BadRequestError
+
 try:
     import docx
     import pdfplumber  # noqa: F401
@@ -273,6 +276,33 @@ class LLMServiceTests(unittest.TestCase):
         self.assertEqual(key, "gsk_streamlit_secret_key_123456")
         self.assertEqual(base_url, GROQ_BASE_URL)
         self.assertEqual(model, DEFAULT_GROQ_MODEL)
+
+    def test_retries_with_json_object_on_json_validate_failed(self) -> None:
+        payload = self._sample_valid_payload()
+        request = httpx.Request("POST", "https://api.groq.com/openai/v1/responses")
+        response_400 = httpx.Response(400, request=request)
+        bad_request = BadRequestError(
+            "Failed to validate JSON (code: json_validate_failed)",
+            response=response_400,
+            body={"error": {"code": "json_validate_failed"}},
+        )
+
+        mock_client = MagicMock()
+        mock_client.responses.create.side_effect = [
+            bad_request,
+            SimpleNamespace(output_text=json.dumps(payload)),
+        ]
+
+        result = analyze_resume(
+            SYNTHETIC_RESUME_TEXT,
+            SYNTHETIC_JOB_DESCRIPTION,
+            client=mock_client,
+        )
+
+        self.assertEqual(mock_client.responses.create.call_count, 2)
+        second_call = mock_client.responses.create.call_args_list[1].kwargs
+        self.assertEqual(second_call["text"]["format"]["type"], "json_object")
+        self.assertEqual(result["job_compatibility_assessment"]["match_score"], 68)
 
 
 if __name__ == "__main__":
