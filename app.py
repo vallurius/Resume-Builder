@@ -178,18 +178,7 @@ def _render_wizard_progress(
     has_analysis: bool,
     has_edits: bool,
 ) -> None:
-    """Display the compact top progress indicator: Upload → Analysis → AI Editor → Download."""
-    step_titles = {
-        1: "Upload Resume",
-        2: "Resume Analysis",
-        3: "AI Resume Editor",
-        4: "Preview & Download",
-    }
-    st.progress(
-        current_step / 4,
-        text=f"Step {current_step} of 4 ({step_titles[current_step]}) — Upload → Analysis → AI Editor → Download",
-    )
-
+    """Display the compact 4-step status header across the top of the page."""
     s1, s2, s3, s4 = st.columns(4)
     with s1:
         if current_step == 1:
