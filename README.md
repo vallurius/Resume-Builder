@@ -1,16 +1,24 @@
-# AI Resume Analyzer and Builder (Phase 1)
+# AI Resume Analyzer and Builder (Phase 1 & Phase 2)
 
-Phase 1 of the **AI Resume Analyzer and Builder** capstone project. This phase demonstrates foundational GenAI integration and prompt engineering using Python, Streamlit, and the OpenAI Responses API with structured JSON output.
+Phase 1 and Phase 2 of the **AI Resume Analyzer and Builder** capstone project. This application demonstrates GenAI integration, prompt engineering, structured JSON outputs, visual match analytics, and iterative conversational resume editing using Python, Streamlit, and the OpenAI/Groq Responses API.
 
-> **Scope Note (Phase 1):** Only direct LLM analysis is implemented in this phase. LangGraph, AI agents, RAG, embeddings, ChromaDB, and vector search are intentionally reserved for later phases.
+> **Scope Note (Phases 1–2):** Only direct LLM analysis and conversational editing are implemented. LangGraph, multi-agent orchestration, RAG, embeddings, ChromaDB, and vector search are intentionally reserved for later phases.
 
 ## Features
 
-- **Streamlit Web UI**: Upload a PDF or DOCX resume, paste a target job description, and trigger analysis with clear loading indicators and error handling.
-- **In-Memory Document Parsing**: Extracts text from PDF (`pdfplumber`) and DOCX (`python-docx`) resumes in memory without persisting files to disk.
-- **OpenAI Responses API Integration**: Analyzes resume and job description pairs via `client.responses.create` with strict JSON Schema output (`text.format`).
-- **Prompt Injection & Grounding Safeguards**: Isolates the resume and job description as untrusted data blocks, forbids fabricating candidate experience, and separates **missing qualifications** from skills **not mentioned in the resume**.
-- **Response Caching in Session State**: Avoids duplicate API calls when Streamlit reruns the page for unchanged inputs.
+### Phase 1 — Resume Analyzer & Visual Analytics
+- **Streamlit Web UI**: Upload a PDF or DOCX resume, paste a target job description, and run compatibility analysis with loading indicators and session caching.
+- **In-Memory Document Parsing**: Extracts text from PDF (`pdfplumber`) and DOCX (`python-docx`) resumes in memory without storing files to disk.
+- **Visual Analytics Dashboard**: Overall match score card, progress bar, skills breakdown chart (Matched vs Missing vs Unverified), required/preferred skill coverage chart, section-wise score chart (`Skills`, `Experience`, `Education`, `ATS Readiness`), and a unified gap analysis table.
+- **Detailed Text Analysis**: Resume summary, matching skills, missing qualifications vs unverified skills, compatibility assessment, and grounded recommendations.
+
+### Phase 2 — Analysis-Aware AI Resume Improvement Assistant
+- **Post-Analysis Activation**: Appears after Phase 1 analysis completes and automatically invalidates stale results if the job description changes.
+- **Proactive Suggested Actions**: Generates clickable quick-action buttons derived directly from the candidate's match score, section scores, and skill gaps.
+- **Conversational Resume Editing**: Built with `st.chat_message()` and `st.chat_input()`, using the uploaded resume, job description, Phase 1 analysis findings, working draft, and recent conversation history.
+- **Accept / Reject / Revise & Undo Workflow**: Displays original vs proposed wording with change type (*Improving Existing Experience* vs *Adding Newly Confirmed Information*), updates the working draft only after acceptance, and supports **Undo Last Change** without altering the original resume.
+- **Candidate State Isolation**: Switching or removing the uploaded resume automatically resets chat history, pending suggestions, accepted changes, and undo history.
+- **Anti-Hallucination & Prompt Isolation**: Never fabricates employers, job titles, skills, certifications, or metrics; asks clarifying questions when supporting user details are missing.
 
 ## Project Structure
 
@@ -19,13 +27,18 @@ Resume_Builder/
 ├── app.py
 ├── services/
 │   ├── __init__.py
-│   └── llm_service.py
+│   ├── llm_service.py
+│   ├── resume_chatbot_service.py
+│   └── resume_state.py
 ├── utils/
 │   ├── __init__.py
 │   └── document_parser.py
 ├── tests/
 │   ├── __init__.py
-│   └── test_phase1.py
+│   ├── test_phase1.py
+│   └── test_phase2.py
+├── .streamlit/
+│   └── config.toml
 ├── requirements.txt
 ├── .env.example
 ├── .gitignore
