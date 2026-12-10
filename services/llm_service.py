@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import os
 from typing import Any
@@ -274,26 +275,51 @@ def _extract_response_text(response: Any) -> str:
     raise LLMServiceError("The OpenAI API returned an empty response.")
 
 
+def _get_setting(name: str) -> str:
+    """Read a setting from environment/.env, falling back to Streamlit Secrets."""
+    env_val = os.getenv(name, "").strip()
+    if env_val:
+        return env_val
+
+    try:
+        import streamlit as st
+
+        if name in st.secrets:
+            secret_val = st.secrets[name]
+            if isinstance(secret_val, str):
+                return secret_val.strip()
+        for section in st.secrets.values():
+            if isinstance(section, Mapping) and name in section:
+                nested_val = section[name]
+                if isinstance(nested_val, str):
+                    return nested_val.strip()
+    except Exception:
+        pass
+
+    return ""
+
+
 def _resolve_provider_config(model: str | None = None) -> tuple[str, str | None, str]:
-    """Load API key, base URL, and model from .env (supports OpenAI and Groq)."""
+    """Load API key, base URL, and model from .env or Streamlit Secrets."""
     load_dotenv(override=True)
 
-    api_key = (os.getenv("OPENAI_API_KEY") or os.getenv("GROQ_API_KEY") or "").strip()
+    api_key = _get_setting("OPENAI_API_KEY") or _get_setting("GROQ_API_KEY")
     if not api_key or api_key == "your_openai_api_key_here":
         raise LLMServiceError(
             "API key is missing or not configured. "
-            "Please set OPENAI_API_KEY (or GROQ_API_KEY) in your .env file."
+            "Please set OPENAI_API_KEY (or GROQ_API_KEY) in your .env file locally "
+            "or in Streamlit App Settings -> Secrets."
         )
 
-    configured_base_url = os.getenv("OPENAI_BASE_URL", "").strip() or None
+    configured_base_url = _get_setting("OPENAI_BASE_URL") or None
     is_groq = api_key.startswith("gsk_") or (
         configured_base_url is not None and "groq.com" in configured_base_url
     )
 
     if is_groq:
         base_url = configured_base_url or GROQ_BASE_URL
-        groq_model = os.getenv("GROQ_MODEL", "").strip()
-        openai_model = os.getenv("OPENAI_MODEL", "").strip()
+        groq_model = _get_setting("GROQ_MODEL")
+        openai_model = _get_setting("OPENAI_MODEL")
         if model:
             selected_model = model.strip()
         elif groq_model:
@@ -304,7 +330,7 @@ def _resolve_provider_config(model: str | None = None) -> tuple[str, str | None,
             selected_model = DEFAULT_GROQ_MODEL
         return api_key, base_url, selected_model
 
-    selected_model = (model or os.getenv("OPENAI_MODEL") or DEFAULT_MODEL).strip()
+    selected_model = (model or _get_setting("OPENAI_MODEL") or DEFAULT_MODEL).strip()
     return api_key, configured_base_url, selected_model
 
 
@@ -360,7 +386,7 @@ def analyze_resume(
     except AuthenticationError as exc:
         raise LLMServiceError(
             f"{provider_name} authentication failed. "
-            "Please verify your API key in the .env file."
+            "Please verify your API key in .env or Streamlit App Settings -> Secrets."
         ) from exc
     except RateLimitError as exc:
         raise LLMServiceError(

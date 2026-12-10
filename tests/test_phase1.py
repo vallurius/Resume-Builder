@@ -261,6 +261,19 @@ class LLMServiceTests(unittest.TestCase):
         self.assertEqual(base_url, GROQ_BASE_URL)
         self.assertEqual(model, DEFAULT_GROQ_MODEL)
 
+    def test_falls_back_to_streamlit_secrets_when_env_is_unset(self) -> None:
+        fake_st = SimpleNamespace(
+            secrets={"general": {"OPENAI_API_KEY": "gsk_streamlit_secret_key_123456"}}
+        )
+        with patch("services.llm_service.load_dotenv"), patch.dict(
+            "os.environ", {}, clear=True
+        ), patch.dict("sys.modules", {"streamlit": fake_st}):
+            key, base_url, model = _resolve_provider_config()
+
+        self.assertEqual(key, "gsk_streamlit_secret_key_123456")
+        self.assertEqual(base_url, GROQ_BASE_URL)
+        self.assertEqual(model, DEFAULT_GROQ_MODEL)
+
 
 if __name__ == "__main__":
     unittest.main()
