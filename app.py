@@ -18,9 +18,11 @@ from services.resume_chatbot_service import (
     detect_local_chat_command,
     generate_resume_edit_response,
 )
+from services.resume_guardrails import OUT_OF_SCOPE_RESPONSE, classify_chat_intent
 from services.resume_state import (
     ResumeEditError,
     accept_pending_suggestion,
+    apply_text_edit,
     create_resume_state,
     get_latest_changes_by_section,
     invalidate_analysis_on_jd_change,
@@ -29,6 +31,12 @@ from services.resume_state import (
     undo_last_change,
 )
 from utils.document_parser import DocumentParseError, extract_resume_text
+from utils.resume_exporter import (
+    export_resume_to_docx,
+    export_resume_to_pdf,
+    render_ats_template_markdown,
+)
+from utils.resume_validator import validate_resume_change
 
 MIN_JOB_DESCRIPTION_CHARS = 10
 
@@ -45,10 +53,10 @@ EDIT_CATEGORY_LABELS = {
 }
 
 
-def _compute_input_hash(file_bytes: bytes, job_description: str) -> str:
-    """Create a deterministic hash of the current inputs to avoid duplicate API calls."""
+def _compute_input_hash(payload_bytes: bytes, job_description: str) -> str:
+    """Create a deterministic hash of inputs to avoid duplicate API calls."""
     hasher = hashlib.sha256()
-    hasher.update(file_bytes)
+    hasher.update(payload_bytes)
     hasher.update(b"\x00")
     hasher.update(job_description.strip().encode("utf-8"))
     return hasher.hexdigest()
@@ -135,7 +143,7 @@ def _build_gap_analysis_df(analysis: dict[str, Any]) -> pd.DataFrame:
             rows.append(
                 {
                     "Skill / Qualification": str(item["skill"]),
-                    "Status": "Unverified (Not Mentioned)",
+                    "Status": "Unverified",
                     "Details": str(item.get("context", "Not mentioned in resume.")),
                 }
             )
@@ -143,8 +151,52 @@ def _build_gap_analysis_df(analysis: dict[str, Any]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _render_skill_badges(analysis: dict[str, Any]) -> None:
+    """Render compact color-coded skill badges for matched, missing, and unverified items."""
+    matched = [
+        item["skill"]
+        for item in (analysis.get("matched_skills") or [])
+        if isinstance(item, dict) and item.get("skill")
+    ]
+    missing = [
+        item["qualification"]
+        for item in (analysis.get("missing_skills") or [])
+        if isinstance(item, dict) and item.get("qualification")
+    ]
+    unverified = [
+        item["skill"]
+        for item in (analysis.get("unverified_skills") or [])
+        if isinstance(item, dict) and item.get("skill")
+    ]
+
+    if not (matched or missing or unverified):
+        return
+
+    with st.container(border=True):
+        st.markdown("**Skill Badges**")
+        badge_cols = st.columns(3)
+        with badge_cols[0]:
+            st.caption("Matched")
+            if matched:
+                st.markdown(" ".join(f":green-badge[{skill}]" for skill in matched))
+            else:
+                st.caption("None identified")
+        with badge_cols[1]:
+            st.caption("Missing Qualifications")
+            if missing:
+                st.markdown(" ".join(f":red-badge[{item}]" for item in missing))
+            else:
+                st.caption("None identified")
+        with badge_cols[2]:
+            st.caption("Unverified (Not Mentioned)")
+            if unverified:
+                st.markdown(" ".join(f":orange-badge[{skill}]" for skill in unverified))
+            else:
+                st.caption("None identified")
+
+
 def _render_visual_analytics(analysis: dict[str, Any]) -> None:
-    """Render match score cards, progress bar, interactive charts, and gap table."""
+    """Render compact score cards, skill badges, meaningful charts, and gap table."""
     st.subheader("Visual Analytics")
 
     match_score = max(0, min(100, _safe_int(analysis.get("match_score"), 0)))
@@ -155,69 +207,79 @@ def _render_visual_analytics(analysis: dict[str, Any]) -> None:
     pref_total = _safe_int(analysis.get("preferred_skills_total"), 0)
     pref_matched = min(_safe_int(analysis.get("preferred_skills_matched"), 0), pref_total)
 
-    with st.container(border=True):
-        card_col1, card_col2, card_col3, card_col4 = st.columns(4)
-        with card_col1:
+    # Compact KPI Score Cards
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        with st.container(border=True):
+            st.metric("Overall Match", f"{match_score}%" if score_available else "N/A")
+    with c2:
+        with st.container(border=True):
+            st.metric("Fit Assessment", fit_level)
+    with c3:
+        with st.container(border=True):
+            req_pct = f"{round((req_matched / req_total) * 100)}%" if req_total > 0 else "N/A"
             st.metric(
-                "Overall Match Score",
-                f"{match_score}%" if score_available else "N/A",
+                "Required Skills",
+                f"{req_matched}/{req_total}" if req_total > 0 else "N/A",
+                delta=req_pct if req_total > 0 else None,
             )
-        with card_col2:
-            st.metric("Fit Level", fit_level)
-        with card_col3:
+    with c4:
+        with st.container(border=True):
+            pref_pct = f"{round((pref_matched / pref_total) * 100)}%" if pref_total > 0 else "N/A"
             st.metric(
-                "Required Skills Matched",
-                f"{req_matched} / {req_total}" if req_total > 0 else "N/A",
-            )
-        with card_col4:
-            st.metric(
-                "Preferred Skills Matched",
-                f"{pref_matched} / {pref_total}" if pref_total > 0 else "N/A",
+                "Preferred Skills",
+                f"{pref_matched}/{pref_total}" if pref_total > 0 else "N/A",
+                delta=pref_pct if pref_total > 0 else None,
             )
 
-        st.progress(
-            match_score / 100.0 if score_available else 0.0,
-            text=f"Overall Resume–Job Match: {match_score}% ({fit_level})"
-            if score_available
-            else "Match score was not provided by the model.",
-        )
+    st.progress(
+        match_score / 100.0 if score_available else 0.0,
+        text=f"Overall Resume–Job Alignment: {match_score}% ({fit_level})"
+        if score_available
+        else "Match score was not provided by the model.",
+    )
+
+    _render_skill_badges(analysis)
 
     chart_col1, chart_col2 = st.columns(2)
 
     with chart_col1:
-        st.markdown("**Skills Breakdown (Matched vs Missing vs Unverified)**")
+        st.markdown("**Skills Composition (Matched vs Missing vs Unverified)**")
         skills_df = _build_skills_breakdown_df(analysis)
         if skills_df["Count"].sum() > 0:
-            fig_skills = px.pie(
+            fig_skills = px.bar(
                 skills_df,
-                names="Category",
-                values="Count",
-                hole=0.5,
+                x="Category",
+                y="Count",
                 color="Category",
+                text="Count",
                 color_discrete_map={
                     "Matched": "#16a34a",
                     "Missing": "#dc2626",
                     "Unverified": "#d97706",
                 },
             )
-            fig_skills.update_traces(textposition="inside", textinfo="value+label")
+            fig_skills.update_traces(textposition="outside")
             fig_skills.update_layout(
+                showlegend=False,
+                yaxis_title="Skills Count",
+                xaxis_title="",
                 margin=dict(t=20, b=20, l=10, r=10),
-                height=320,
-                legend_title_text="",
+                height=300,
             )
             st.plotly_chart(fig_skills, width="stretch")
         else:
             st.info("No skill breakdown items were returned to chart.")
 
     with chart_col2:
-        st.markdown("**Required & Preferred Skills Coverage**")
+        st.markdown("**Required & Preferred Coverage**")
         coverage_df = _build_requirement_coverage_df(analysis)
         if coverage_df["Count"].sum() > 0:
-            fig_cov = go.Figure()
-            matched_rows = coverage_df[coverage_df["Metric"] == "Matched"]
-            total_rows = coverage_df[coverage_df["Metric"] == "Total"]
+            matched_rows = coverage_df[coverage_df["Metric"] == "Matched"].reset_index(drop=True)
+            total_rows = coverage_df[coverage_df["Metric"] == "Total"].reset_index(drop=True)
+            unmet_counts = (total_rows["Count"] - matched_rows["Count"]).clip(lower=0)
 
+            fig_cov = go.Figure()
             fig_cov.add_trace(
                 go.Bar(
                     name="Matched",
@@ -225,31 +287,31 @@ def _render_visual_analytics(analysis: dict[str, Any]) -> None:
                     y=matched_rows["Count"],
                     marker_color="#2563eb",
                     text=matched_rows["Count"],
-                    textposition="auto",
+                    textposition="inside",
                 )
             )
             fig_cov.add_trace(
                 go.Bar(
-                    name="Total in Job Description",
+                    name="Remaining",
                     x=total_rows["Requirement Type"],
-                    y=total_rows["Count"],
-                    marker_color="#cbd5e1",
-                    text=total_rows["Count"],
-                    textposition="auto",
+                    y=unmet_counts,
+                    marker_color="#e2e8f0",
+                    text=unmet_counts,
+                    textposition="inside",
                 )
             )
             fig_cov.update_layout(
-                barmode="group",
+                barmode="stack",
                 yaxis_title="Number of Skills",
                 margin=dict(t=20, b=20, l=10, r=10),
-                height=320,
+                height=300,
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
             )
             st.plotly_chart(fig_cov, width="stretch")
         else:
             st.info("Required and preferred skill counts were not returned.")
 
-    st.markdown("**Section-Wise Score Breakdown**")
+    st.markdown("**Section Readiness Scores**")
     section_df = _build_section_scores_df(analysis)
     if not section_df.empty:
         fig_sections = px.bar(
@@ -258,18 +320,19 @@ def _render_visual_analytics(analysis: dict[str, Any]) -> None:
             y="Section",
             orientation="h",
             text="Score",
-            range_x=[0, 100],
+            range_x=[0, 105],
             color="Score",
             color_continuous_scale=["#dc2626", "#f59e0b", "#16a34a"],
             range_color=[0, 100],
         )
+        fig_sections.add_vline(x=70, line_dash="dash", line_color="#64748b")
         fig_sections.update_traces(texttemplate="%{text}%", textposition="outside")
         fig_sections.update_layout(
             coloraxis_showscale=False,
-            xaxis_title="Score (%)",
+            xaxis_title="Readiness Score (%)",
             yaxis_title="",
             margin=dict(t=15, b=20, l=10, r=30),
-            height=260,
+            height=250,
         )
         st.plotly_chart(fig_sections, width="stretch")
     else:
@@ -278,7 +341,14 @@ def _render_visual_analytics(analysis: dict[str, Any]) -> None:
     st.markdown("**Gap Analysis Table**")
     gap_df = _build_gap_analysis_df(analysis)
     if not gap_df.empty:
-        st.dataframe(gap_df, width="stretch", hide_index=True)
+        status_filter = st.multiselect(
+            "Filter by status",
+            options=["Missing", "Unverified", "Matched"],
+            default=["Missing", "Unverified", "Matched"],
+            key="gap_table_status_filter",
+        )
+        filtered_df = gap_df[gap_df["Status"].isin(status_filter)] if status_filter else gap_df
+        st.dataframe(filtered_df, width="stretch", hide_index=True)
     else:
         st.info("No matched, missing, or unverified skills were returned for the gap table.")
 
@@ -355,6 +425,7 @@ def _sync_uploaded_resume_state(uploaded_file: Any, job_description: str) -> str
             st.session_state["resume_state"] = None
             st.session_state["active_result_key"] = None
             st.session_state["analyzed_jd"] = None
+            st.session_state["active_reanalysis_key"] = None
         return None
 
     file_bytes = uploaded_file.getvalue()
@@ -362,6 +433,7 @@ def _sync_uploaded_resume_state(uploaded_file: Any, job_description: str) -> str
         st.session_state["resume_state"] = None
         st.session_state["active_result_key"] = None
         st.session_state["analyzed_jd"] = None
+        st.session_state["active_reanalysis_key"] = None
         return "The uploaded resume file is empty."
 
     resume_hash = hashlib.sha256(file_bytes).hexdigest()
@@ -374,6 +446,7 @@ def _sync_uploaded_resume_state(uploaded_file: Any, job_description: str) -> str
             st.session_state["resume_state"] = None
             st.session_state["active_result_key"] = None
             st.session_state["analyzed_jd"] = None
+            st.session_state["active_reanalysis_key"] = None
             return str(exc)
 
         st.session_state["resume_state"] = create_resume_state(
@@ -383,6 +456,7 @@ def _sync_uploaded_resume_state(uploaded_file: Any, job_description: str) -> str
         )
         st.session_state["active_result_key"] = None
         st.session_state["analyzed_jd"] = None
+        st.session_state["active_reanalysis_key"] = None
 
     return None
 
@@ -403,7 +477,8 @@ def _handle_chat_submission(
 
     if local_cmd == "accept":
         resume_state["chat_history"].append({"role": "user", "content": cleaned_message})
-        if resume_state.get("pending_suggestion") is None:
+        pending = resume_state.get("pending_suggestion")
+        if pending is None:
             resume_state["chat_history"].append(
                 {
                     "role": "assistant",
@@ -412,9 +487,16 @@ def _handle_chat_submission(
             )
             return None
         try:
-            accepted = accept_pending_suggestion(resume_state)
+            accepted = accept_pending_suggestion(resume_state, allow_flagged=False)
         except ResumeEditError as exc:
+            resume_state["chat_history"].append(
+                {
+                    "role": "assistant",
+                    "content": str(exc),
+                }
+            )
             return str(exc)
+        st.session_state["active_reanalysis_key"] = None
         resume_state["chat_history"].append(
             {
                 "role": "assistant",
@@ -456,6 +538,7 @@ def _handle_chat_submission(
             )
             return None
         reverted = undo_last_change(resume_state)
+        st.session_state["active_reanalysis_key"] = None
         section_label = reverted["section"] if reverted else "the last section"
         resume_state["chat_history"].append(
             {
@@ -480,6 +563,20 @@ def _handle_chat_submission(
 
     if not cleaned_jd or len(cleaned_jd) < MIN_JOB_DESCRIPTION_CHARS:
         return "Please enter a job description (at least 10 characters) above before chatting."
+
+    try:
+        intent = classify_chat_intent(
+            cleaned_message,
+            chat_history=resume_state["chat_history"],
+            pending_suggestion=resume_state.get("pending_suggestion"),
+        )
+    except LLMServiceError as exc:
+        return str(exc)
+
+    if intent == "OUT_OF_SCOPE":
+        resume_state["chat_history"].append({"role": "user", "content": cleaned_message})
+        resume_state["chat_history"].append({"role": "assistant", "content": OUT_OF_SCOPE_RESPONSE})
+        return None
 
     try:
         with st.spinner("Reviewing your analysis and drafting tailored suggestions..."):
@@ -559,6 +656,7 @@ def _render_assistant_section(
                 with st.chat_message(msg["role"]):
                     st.markdown(msg["content"])
 
+    st.markdown("**Need more changes? Ask AI**")
     prompt = st.chat_input(
         "Ask about your analysis or request an edit (e.g., 'Improve my summary', 'Make it shorter', 'Accept this change')..."
     )
@@ -575,12 +673,44 @@ def _render_assistant_section(
             st.rerun()
 
 
+def _ensure_pending_validation(
+    resume_state: dict[str, Any],
+    pending: dict[str, Any],
+) -> dict[str, Any]:
+    """Ensure a pending suggestion has a fresh validation report against the working draft."""
+    existing = pending.get("validation")
+    if isinstance(existing, dict) and "status" in existing and "flags" in existing:
+        return existing
+
+    try:
+        candidate = apply_text_edit(
+            resume_state["working_resume"],
+            str(pending.get("target_section") or "General"),
+            str(pending.get("original_text") or ""),
+            str(pending.get("proposed_text") or ""),
+            edit_category=str(pending.get("edit_category") or "improve_existing"),
+        )
+    except ResumeEditError:
+        return {"status": "passed", "flags": []}
+
+    report = validate_resume_change(
+        original_resume=resume_state["original_resume"],
+        current_working_resume=resume_state["working_resume"],
+        candidate_updated_resume=candidate,
+        target_section=str(pending.get("target_section") or "General"),
+        edit_category=str(pending.get("edit_category") or "improve_existing"),
+        chat_history=resume_state.get("chat_history"),
+    )
+    pending["validation"] = report
+    return report
+
+
 def _render_suggested_changes_section(
     resume_state: dict[str, Any],
     job_description: str,
     analysis_results: dict[str, Any],
 ) -> None:
-    """Section 3: Original vs proposed wording, explanation, and Accept / Reject / Revise controls."""
+    """Section 3: Original vs proposed wording, validation flags, and Accept / Reject / Revise."""
     st.divider()
     st.header("3. Suggested Resume Changes")
 
@@ -591,6 +721,9 @@ def _render_suggested_changes_section(
         )
         return
 
+    validation = _ensure_pending_validation(resume_state, pending)
+    is_flagged = validation.get("status") == "flagged"
+
     with st.container(border=True):
         target_section = pending.get("target_section", "General")
         edit_category = pending.get("edit_category", "improve_existing")
@@ -598,6 +731,25 @@ def _render_suggested_changes_section(
 
         st.markdown(f"**Target Section:** {target_section}  ·  **Change Type:** {category_label}")
         st.markdown(f"**Why this is suggested:** {pending.get('explanation', '')}")
+
+        if is_flagged:
+            flag_lines = "\n".join(
+                f"- **{flag['category']}**: {flag['message']}"
+                for flag in validation.get("flags", [])
+            )
+            st.warning(
+                "Review required before accepting — uncertain or unverified changes detected:\n\n"
+                f"{flag_lines}"
+            )
+            confirmed_flagged = st.checkbox(
+                "I have reviewed the flagged items above and confirm they are accurate.",
+                key="confirm_flagged_edit",
+            )
+        else:
+            st.markdown(
+                ":green-badge[Validation Passed] No unverified dates, metrics, credentials, or removed info detected."
+            )
+            confirmed_flagged = True
 
         orig_col, prop_col = st.columns(2)
         with orig_col:
@@ -609,18 +761,28 @@ def _render_suggested_changes_section(
 
         btn_accept, btn_reject = st.columns(2)
         with btn_accept:
-            if st.button("Accept Change", type="primary", width="stretch"):
+            accept_label = "Approve & Apply Flagged Change" if is_flagged else "Accept Change"
+            if st.button(
+                accept_label,
+                type="primary",
+                disabled=not confirmed_flagged,
+                width="stretch",
+            ):
                 try:
-                    accepted = accept_pending_suggestion(resume_state)
+                    accepted = accept_pending_suggestion(
+                        resume_state,
+                        allow_flagged=confirmed_flagged,
+                    )
                 except ResumeEditError as exc:
                     st.error(str(exc))
                 else:
+                    st.session_state["active_reanalysis_key"] = None
                     resume_state["chat_history"].append(
                         {
                             "role": "assistant",
                             "content": (
                                 f"Accepted change to **{accepted['section']}**. "
-                                "Your working resume preview has been updated."
+                                "Your working resume preview and exports have been updated."
                             ),
                         }
                     )
@@ -644,7 +806,7 @@ def _render_suggested_changes_section(
             revision_instruction = st.text_input(
                 "Request a revision to this suggestion",
                 key="pending_revision_input",
-                placeholder="e.g., Make it shorter, or emphasize API performance...",
+                placeholder="e.g., Make it shorter, or remove unconfirmed metrics...",
             )
         with rev_col2:
             st.write("")
@@ -705,12 +867,114 @@ def _render_highlighted_working_resume(
                 st.text(content)
 
 
-def _render_updated_preview_section(resume_state: dict[str, Any]) -> None:
-    """Section 4: Current working resume preview, accepted modifications, and Undo Last Change."""
+def _render_side_by_side_comparison(
+    original_resume: str,
+    working_resume: str,
+    updated_sections: list[str],
+    latest_changes: list[dict[str, Any]],
+) -> None:
+    """Render a side-by-side comparison of original vs updated resume with highlights."""
+    orig_col, edit_col = st.columns(2)
+    with orig_col:
+        st.markdown("**Original Uploaded Resume (Preserved)**")
+        with st.container(height=420, border=True):
+            orig_blocks = split_resume_into_sections(original_resume)
+            updated_set = set(updated_sections)
+            for block in orig_blocks:
+                heading = block["heading"]
+                content = block["content"]
+                if block["section"] in updated_set:
+                    with st.container(border=True):
+                        if heading:
+                            st.markdown(f"**{heading}** :orange-badge[ORIGINAL]")
+                        st.text(content)
+                else:
+                    if heading:
+                        st.markdown(f"**{heading}**")
+                    if content:
+                        st.text(content)
+
+    with edit_col:
+        st.markdown("**Updated Working Resume**")
+        with st.container(height=420, border=True):
+            _render_highlighted_working_resume(
+                working_resume,
+                updated_sections,
+                latest_changes,
+            )
+
+    diff_lines = list(
+        difflib.unified_diff(
+            original_resume.splitlines(),
+            working_resume.splitlines(),
+            fromfile="original_resume",
+            tofile="updated_resume",
+            lineterm="",
+        )
+    )
+    if diff_lines:
+        with st.expander("Line-by-Line Diff"):
+            st.code("\n".join(diff_lines), language="diff")
+
+
+def _render_reanalysis_comparison(
+    original_analysis: dict[str, Any],
+    updated_analysis: dict[str, Any],
+) -> None:
+    """Compare original vs updated LLM match assessments side by side."""
+    orig_score = _safe_int(original_analysis.get("match_score"), 0)
+    new_score = _safe_int(updated_analysis.get("match_score"), 0)
+    delta = new_score - orig_score
+
+    with st.container(border=True):
+        st.markdown("**Original vs Updated Match Assessment**")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.metric("Original Match Score", f"{orig_score}%", str(original_analysis.get("fit_level", "")))
+        with c2:
+            st.metric(
+                "Updated Match Score",
+                f"{new_score}%",
+                delta=f"{delta:+d}% ({updated_analysis.get('fit_level', '')})",
+            )
+        with c3:
+            orig_matched = len(original_analysis.get("matched_skills") or [])
+            new_matched = len(updated_analysis.get("matched_skills") or [])
+            st.metric("Matched Skills", new_matched, delta=f"{new_matched - orig_matched:+d}")
+
+        orig_sec = original_analysis.get("section_scores") or {}
+        new_sec = updated_analysis.get("section_scores") or {}
+        sec_rows: list[dict[str, Any]] = []
+        for key, label in SECTION_LABELS.items():
+            o_val = orig_sec.get(key)
+            n_val = new_sec.get(key)
+            if isinstance(o_val, int) or isinstance(n_val, int):
+                sec_rows.append(
+                    {
+                        "Section": label,
+                        "Original Score": f"{o_val}%" if isinstance(o_val, int) else "N/A",
+                        "Updated Score": f"{n_val}%" if isinstance(n_val, int) else "N/A",
+                        "Change": (
+                            f"{n_val - o_val:+d}%"
+                            if isinstance(o_val, int) and isinstance(n_val, int)
+                            else "N/A"
+                        ),
+                    }
+                )
+        if sec_rows:
+            st.dataframe(pd.DataFrame(sec_rows), width="stretch", hide_index=True)
+
+
+def _render_updated_preview_section(
+    resume_state: dict[str, Any],
+    job_description: str,
+    original_analysis: dict[str, Any],
+) -> None:
+    """Section 4: ATS template preview, side-by-side comparison, exports, undo, and reanalysis."""
     st.divider()
     header_col, undo_col = st.columns([3, 1])
     with header_col:
-        st.header("4. Updated Resume Preview")
+        st.header("4. Updated Resume Preview & Export")
     with undo_col:
         st.write("")
         if st.button(
@@ -723,6 +987,7 @@ def _render_updated_preview_section(resume_state: dict[str, Any]) -> None:
             except ResumeEditError as exc:
                 st.error(str(exc))
             else:
+                st.session_state["active_reanalysis_key"] = None
                 section_name = reverted["section"] if reverted else "the last section"
                 resume_state["chat_history"].append(
                     {
@@ -762,44 +1027,95 @@ def _render_updated_preview_section(resume_state: dict[str, Any]) -> None:
 
     preview_mode = st.radio(
         "Preview Mode",
-        options=["Current Working Resume", "Compare Original vs Edited"],
+        options=[
+            "ATS-Friendly Template",
+            "Side-by-Side Comparison",
+            "Highlighted Working Draft",
+        ],
         horizontal=True,
     )
 
-    if preview_mode == "Current Working Resume":
+    if preview_mode == "ATS-Friendly Template":
+        with st.container(border=True):
+            if updated_sections:
+                st.markdown(
+                    "Updated sections: "
+                    + " ".join(f":green-badge[{sec}]" for sec in updated_sections)
+                )
+            st.markdown(render_ats_template_markdown(resume_state["working_resume"]))
+    elif preview_mode == "Side-by-Side Comparison":
+        _render_side_by_side_comparison(
+            resume_state["original_resume"],
+            resume_state["working_resume"],
+            updated_sections,
+            latest_changes,
+        )
+    else:
         with st.container(height=420, border=True):
             _render_highlighted_working_resume(
                 resume_state["working_resume"],
                 updated_sections,
                 latest_changes,
             )
-    else:
-        orig_col, edit_col = st.columns(2)
-        with orig_col:
-            st.caption("Original Uploaded Resume (Preserved)")
-            with st.container(height=360, border=True):
-                st.text(resume_state["original_resume"])
-        with edit_col:
-            st.caption("Current Working Resume")
-            with st.container(height=360, border=True):
-                _render_highlighted_working_resume(
-                    resume_state["working_resume"],
-                    updated_sections,
-                    latest_changes,
-                )
 
-        diff_lines = list(
-            difflib.unified_diff(
-                resume_state["original_resume"].splitlines(),
-                resume_state["working_resume"].splitlines(),
-                fromfile="original",
-                tofile="working_draft",
-                lineterm="",
-            )
+    # Export updated working resume as DOCX and PDF
+    st.markdown("**Download Updated Resume**")
+    docx_bytes = export_resume_to_docx(resume_state["working_resume"])
+    pdf_bytes = export_resume_to_pdf(resume_state["working_resume"])
+    dl_col1, dl_col2 = st.columns(2)
+    with dl_col1:
+        st.download_button(
+            "Download Updated Resume (DOCX)",
+            data=docx_bytes,
+            file_name="updated_resume.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            width="stretch",
         )
-        if diff_lines:
-            with st.expander("Line-by-Line Diff"):
-                st.code("\n".join(diff_lines), language="diff")
+    with dl_col2:
+        st.download_button(
+            "Download Updated Resume (PDF)",
+            data=pdf_bytes,
+            file_name="updated_resume.pdf",
+            mime="application/pdf",
+            width="stretch",
+        )
+
+    # Optional Reanalyze Resume flow (never auto-inflates score after editing)
+    st.divider()
+    st.markdown("**Compare Original vs Updated Match Score (Optional)**")
+    has_edits = resume_state["working_resume"].strip() != resume_state["original_resume"].strip()
+    if st.button(
+        "Reanalyze Updated Resume",
+        disabled=not has_edits,
+        help="Accept at least one change to compare the updated resume against the original match score.",
+    ):
+        cleaned_jd = job_description.strip()
+        re_key = _compute_input_hash(
+            resume_state["working_resume"].encode("utf-8"),
+            cleaned_jd,
+        )
+        re_cache: dict[str, dict[str, Any]] = st.session_state["reanalysis_cache"]
+        if re_key in re_cache:
+            st.session_state["active_reanalysis_key"] = re_key
+            st.info("Showing cached re-analysis for the current working resume.")
+        else:
+            try:
+                with st.spinner("Re-analyzing your updated working resume..."):
+                    updated_analysis = analyze_resume(resume_state["working_resume"], cleaned_jd)
+            except LLMServiceError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error("An unexpected error occurred while re-analyzing the updated resume.")
+            else:
+                re_cache[re_key] = updated_analysis
+                st.session_state["active_reanalysis_key"] = re_key
+
+    active_re_key = st.session_state.get("active_reanalysis_key")
+    if active_re_key and active_re_key in st.session_state["reanalysis_cache"]:
+        _render_reanalysis_comparison(
+            original_analysis,
+            st.session_state["reanalysis_cache"][active_re_key],
+        )
 
 
 def main() -> None:
@@ -812,14 +1128,18 @@ def main() -> None:
 
     st.title("AI Resume Analyzer and Builder")
     st.caption(
-        "Upload your resume (PDF or DOCX), paste a job description, run Phase 1 analysis, "
-        "and use the analysis-aware AI Resume Improvement Assistant to refine your working draft."
+        "Upload your resume (PDF or DOCX), analyze compatibility against a job description, "
+        "refine sections safely with the AI Resume Improvement Assistant, and export as DOCX or PDF."
     )
 
     if "analysis_cache" not in st.session_state:
         st.session_state["analysis_cache"] = {}
+    if "reanalysis_cache" not in st.session_state:
+        st.session_state["reanalysis_cache"] = {}
     if "active_result_key" not in st.session_state:
         st.session_state["active_result_key"] = None
+    if "active_reanalysis_key" not in st.session_state:
+        st.session_state["active_reanalysis_key"] = None
     if "analyzed_jd" not in st.session_state:
         st.session_state["analyzed_jd"] = None
     if "resume_state" not in st.session_state:
@@ -851,6 +1171,7 @@ def main() -> None:
         if jd_invalidated:
             st.session_state["active_result_key"] = None
             st.session_state["analyzed_jd"] = None
+            st.session_state["active_reanalysis_key"] = None
 
     if parse_error:
         st.error(parse_error)
@@ -913,17 +1234,17 @@ def main() -> None:
     if active_key and active_key in st.session_state["analysis_cache"] and resume_state is not None:
         active_analysis = st.session_state["analysis_cache"][active_key]
 
-        # Section 1: Resume Analysis (Phase 1 Dashboard + Text Analysis)
+        # Section 1: Resume Analysis (Redesigned Visuals + Detailed Text Analysis)
         _render_results(active_analysis)
 
-        # Section 2: AI Resume Improvement Assistant (Proactive Suggestions + Chat)
+        # Section 2: AI Resume Improvement Assistant
         _render_assistant_section(resume_state, job_description, active_analysis)
 
-        # Section 3: Suggested Resume Changes (Original vs Proposed + Accept / Reject / Revise)
+        # Section 3: Suggested Resume Changes (with Validation Gate)
         _render_suggested_changes_section(resume_state, job_description, active_analysis)
 
-        # Section 4: Updated Resume Preview (Working Draft + Accepted Changes + Undo)
-        _render_updated_preview_section(resume_state)
+        # Section 4: Updated Resume Preview, Side-by-Side Comparison, DOCX/PDF Export & Reanalysis
+        _render_updated_preview_section(resume_state, job_description, active_analysis)
 
 
 if __name__ == "__main__":

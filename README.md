@@ -16,7 +16,8 @@ Phase 1 and Phase 2 of the **AI Resume Analyzer and Builder** capstone project. 
 - **Post-Analysis Activation**: Appears after Phase 1 analysis completes and automatically invalidates stale results if the job description changes.
 - **Proactive Suggested Actions**: Generates clickable quick-action buttons derived directly from the candidate's match score, section scores, and skill gaps.
 - **Conversational Resume Editing**: Built with `st.chat_message()` and `st.chat_input()`, using the uploaded resume, job description, Phase 1 analysis findings, working draft, and recent conversation history.
-- **Accept / Reject / Revise & Undo Workflow**: Displays original vs proposed wording with change type (*Improving Existing Experience* vs *Adding Newly Confirmed Information*), updates the working draft only after acceptance, and supports **Undo Last Change** without altering the original resume.
+- **Accept / Reject / Revise, Validation Gate & Undo**: Flags unverified metrics, altered employment years, unsupported credentials, or removed info before applying; updates the working draft only upon acceptance, prevents duplicate section edits, and supports **Undo Last Change**.
+- **ATS-Friendly Preview, Side-by-Side Diff & DOCX/PDF Export**: Compare the preserved original against the updated working resume, view a clean single-column ATS template, export directly to **DOCX** or **PDF**, and optionally **Reanalyze Updated Resume** to compare match scores.
 - **Candidate State Isolation**: Switching or removing the uploaded resume automatically resets chat history, pending suggestions, accepted changes, and undo history.
 - **Anti-Hallucination & Prompt Isolation**: Never fabricates employers, job titles, skills, certifications, or metrics; asks clarifying questions when supporting user details are missing.
 
@@ -29,12 +30,16 @@ Resume_Builder/
 │   ├── __init__.py
 │   ├── llm_service.py
 │   ├── resume_chatbot_service.py
+│   ├── resume_guardrails.py
 │   └── resume_state.py
 ├── utils/
 │   ├── __init__.py
-│   └── document_parser.py
+│   ├── document_parser.py
+│   ├── resume_exporter.py
+│   └── resume_validator.py
 ├── tests/
 │   ├── __init__.py
+│   ├── test_guardrails.py
 │   ├── test_phase1.py
 │   └── test_phase2.py
 ├── .streamlit/

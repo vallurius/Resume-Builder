@@ -545,8 +545,10 @@ def _create_structured_response(
     is_groq: bool,
     schema_name: str = "resume_analysis",
     schema: dict[str, Any] = ANALYSIS_JSON_SCHEMA,
+    max_output_tokens: int | None = None,
 ) -> Any:
     """Call Responses API with strict json_schema and fall back to json_object on json_validate_failed."""
+    resolved_max_tokens = max_output_tokens if max_output_tokens is not None else (1600 if is_groq else 4096)
     request_kwargs: dict[str, Any] = {
         "model": model,
         "instructions": instructions,
@@ -560,7 +562,7 @@ def _create_structured_response(
             }
         },
         "temperature": 0.2,
-        "max_output_tokens": 1600 if is_groq else 4096,
+        "max_output_tokens": resolved_max_tokens,
     }
     if is_groq:
         request_kwargs["reasoning"] = {"effort": "low"}
@@ -596,6 +598,7 @@ def invoke_structured_llm(
     schema: dict[str, Any],
     model: str | None = None,
     client: OpenAI | None = None,
+    max_output_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Execute a structured JSON Responses API call using shared OpenAI/Groq config."""
     if client is not None:
@@ -618,6 +621,7 @@ def invoke_structured_llm(
             is_groq=is_groq,
             schema_name=schema_name,
             schema=schema,
+            max_output_tokens=max_output_tokens,
         )
     except AuthenticationError as exc:
         raise LLMServiceError(

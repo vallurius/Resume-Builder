@@ -29,6 +29,13 @@ from services.resume_state import (
     reject_pending_suggestion,
     undo_last_change,
 )
+from utils.document_parser import extract_resume_text
+from utils.resume_exporter import (
+    export_resume_to_docx,
+    export_resume_to_pdf,
+    render_ats_template_markdown,
+)
+from utils.resume_validator import validate_resume_change
 import tests.test_phase1 as test_phase1
 
 CANDIDATE_A_RESUME = (
@@ -498,11 +505,23 @@ class Phase2SessionLifecycleAndUITests(unittest.TestCase):
             # Original uploaded resume never modified
             self.assertEqual(at.session_state["resume_state"]["original_resume"], initial_original)
 
-            # Verify preview text widgets and visual UPDATED badge reflect Edit 2
+            # Default ATS-Friendly Template preview includes Edit 2 (and not superseded Edit 1)
+            ats_templates = [m.value for m in at.markdown if "**TECHNICAL SKILLS**" in m.value]
+            self.assertEqual(len(ats_templates), 1)
+            self.assertIn("Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git", ats_templates[0])
+            self.assertNotIn("APIs & Tools: REST APIs, Git", ats_templates[0])
+            # Current Accepted Section Updates renders only the latest update for Technical Skills
+            self.assertEqual(len(at.success), 1)
+            self.assertIn("Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git", at.success[0].value)
+
+            # Switch to Side-by-Side Comparison (triggers rerun, tests persistence + highlights)
+            at.radio[0].set_value("Side-by-Side Comparison").run()
+            self.assertFalse(at.exception)
             preview_texts = "\n".join(t.value for t in at.text)
             self.assertIn("Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git", preview_texts)
-            self.assertNotIn("APIs & Tools: REST APIs, Git", preview_texts)
             self.assertTrue(any("UPDATED" in m.value for m in at.markdown))
+            self.assertTrue(any("ORIGINAL" in m.value for m in at.markdown))
+            self.assertEqual(at.session_state["resume_state"]["original_resume"], initial_original)
 
             # Latest changes per section keeps only 1 active Technical Skills summary card
             latest = get_latest_changes_by_section(
@@ -511,14 +530,37 @@ class Phase2SessionLifecycleAndUITests(unittest.TestCase):
             self.assertEqual(len(latest), 1)
             self.assertEqual(latest[0]["section"], "Technical Skills")
 
-            # Rerun persistence check (e.g., switching preview radio mode triggers rerun)
-            at.radio[0].set_value("Compare Original vs Edited").run()
-            self.assertFalse(at.exception)
-            self.assertIn(
-                "Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git",
-                at.session_state["resume_state"]["working_resume"],
+            # Verify DOCX and PDF exports contain Edit 2 (and not superseded Edit 1)
+            docx_bytes = export_resume_to_docx(draft_after_edit2)
+            pdf_bytes = export_resume_to_pdf(draft_after_edit2)
+            exported_docx_text = extract_resume_text(
+                _InMemoryUpload("updated_resume.docx", docx_bytes)
             )
-            self.assertEqual(at.session_state["resume_state"]["original_resume"], initial_original)
+            exported_pdf_text = extract_resume_text(
+                _InMemoryUpload("updated_resume.pdf", pdf_bytes)
+            )
+            for exported in (exported_docx_text, exported_pdf_text):
+                self.assertIn(
+                    "Languages: Python, SQL | Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git",
+                    exported,
+                )
+                self.assertNotIn("APIs & Tools: REST APIs, Git", exported)
+                self.assertIn("Backend Developer at Acme Corp (2024-2026)", exported)
+
+            # Score did NOT auto-increase after editing; Reanalyze Updated Resume runs on demand
+            self.assertIsNone(at.session_state["active_reanalysis_key"])
+            reanalyzed_payload = validate_analysis_payload(
+                {
+                    **test_phase1.LLMServiceTests()._sample_valid_payload(),
+                    "match_score": 76,
+                    "fit_level": "Moderate Fit",
+                }
+            )
+            with patch("services.llm_service.analyze_resume", return_value=reanalyzed_payload):
+                [b for b in at.button if b.label == "Reanalyze Updated Resume"][0].click().run()
+            self.assertFalse(at.exception)
+            self.assertIsNotNone(at.session_state["active_reanalysis_key"])
+            self.assertTrue(any("76%" in str(m.value) for m in at.metric))
 
             # Subsequent chatbot request receives the latest Edit 2 working_resume
             mock_client = MagicMock()
@@ -557,6 +599,129 @@ class Phase2SessionLifecycleAndUITests(unittest.TestCase):
             )
             [b for b in at.button if b.label == "Undo Last Change"][0].click().run()
             self.assertEqual(at.session_state["resume_state"]["working_resume"], initial_original)
+
+
+class ResumeValidatorAndExportTests(unittest.TestCase):
+    def test_validator_flags_metrics_dates_credentials_and_removed_sections(self) -> None:
+        original = (
+            "Jordan Taylor\n"
+            "jordan@example.com | 555-123-4567\n"
+            "Professional Summary\n"
+            "Software engineer with 2 years of Python experience.\n\n"
+            "Work Experience\n"
+            "Backend Developer at Acme Corp (2024-2026)\n"
+            "- Built FastAPI services and PostgreSQL pipelines."
+        )
+
+        # Fabricated metric (45%) + altered year (2019) + unconfirmed AWS Certified
+        suspect_candidate = (
+            "Jordan Taylor\n"
+            "Professional Summary\n"
+            "AWS Certified engineer with 2 years of Python experience.\n\n"
+            "Work Experience\n"
+            "Backend Developer at Acme Corp (2019-2026)\n"
+            "- Built FastAPI services reducing latency by 45%."
+        )
+        report = validate_resume_change(
+            original_resume=original,
+            current_working_resume=original,
+            candidate_updated_resume=suspect_candidate,
+            target_section="Work Experience",
+            edit_category="improve_existing",
+            chat_history=[{"role": "user", "content": "Improve my experience bullets."}],
+        )
+        self.assertEqual(report["status"], "flagged")
+        categories = {f["category"] for f in report["flags"]}
+        self.assertIn("Altered Employment Details", categories)
+        self.assertIn("Potential Fabricated Achievement / Metric", categories)
+        self.assertIn("Unsupported Qualification", categories)
+        self.assertIn("Accidentally Removed Information", categories)
+
+        # Flagged edit must NOT be accepted without allow_flagged=True
+        state = create_resume_state("h", original, SAMPLE_JD)
+        state["pending_suggestion"] = {
+            "target_section": "Work Experience",
+            "edit_category": "improve_existing",
+            "original_text": "- Built FastAPI services and PostgreSQL pipelines.",
+            "proposed_text": "- Built FastAPI services reducing latency by 45%.",
+            "explanation": "Added impact.",
+            "validation": report,
+        }
+        with self.assertRaises(ResumeEditError):
+            accept_pending_suggestion(state, allow_flagged=False)
+
+        # Clean grounded edit passes validation
+        clean_candidate = original.replace(
+            "- Built FastAPI services and PostgreSQL pipelines.",
+            "- Architected and maintained FastAPI services and PostgreSQL pipelines.",
+        )
+        clean_report = validate_resume_change(
+            original_resume=original,
+            current_working_resume=original,
+            candidate_updated_resume=clean_candidate,
+            target_section="Work Experience",
+            edit_category="improve_existing",
+            chat_history=[{"role": "user", "content": "Use stronger action verbs."}],
+        )
+        self.assertEqual(clean_report["status"], "passed")
+        self.assertEqual(clean_report["flags"], [])
+
+    def test_ats_template_and_exports_preserve_unicode_and_structure(self) -> None:
+        resume = (
+            "Jordan Taylor\n"
+            "jordan@example.com • San Francisco, CA\n\n"
+            "Professional Summary\n"
+            "Backend engineer — Python & FastAPI.\n\n"
+            "Technical Skills\n"
+            "Python, FastAPI, PostgreSQL"
+        )
+        md = render_ats_template_markdown(resume)
+        self.assertIn("### Jordan Taylor", md)
+        self.assertIn("**TECHNICAL SKILLS**", md)
+
+        docx_text = extract_resume_text(
+            _InMemoryUpload("ats.docx", export_resume_to_docx(resume))
+        )
+        pdf_text = extract_resume_text(
+            _InMemoryUpload("ats.pdf", export_resume_to_pdf(resume))
+        )
+        self.assertIn("Python, FastAPI, PostgreSQL", docx_text)
+        self.assertIn("Python, FastAPI, PostgreSQL", pdf_text)
+
+    def test_ui_validation_gate_blocks_flagged_edit_until_confirmed(self) -> None:
+        upload = _InMemoryUpload("jordan.docx", test_phase1._build_synthetic_docx_bytes())
+        mock_analysis = validate_analysis_payload(test_phase1.LLMServiceTests()._sample_valid_payload())
+
+        with patch("streamlit.file_uploader", return_value=upload), patch(
+            "services.llm_service.analyze_resume", return_value=mock_analysis
+        ):
+            at = AppTest.from_file("app.py", default_timeout=30).run()
+            at.text_area[0].input(SAMPLE_JD).run()
+            [b for b in at.button if b.label == "Analyze Resume"][0].click().run()
+
+            # Propose an edit introducing an unverified 55% metric
+            at.session_state["resume_state"]["pending_suggestion"] = {
+                "response_type": "edit_proposal",
+                "edit_category": "improve_existing",
+                "target_section": "Professional Summary",
+                "explanation": "Quantified experience.",
+                "original_text": "Software Engineer with 2 years of Python experience.",
+                "proposed_text": "Software Engineer with 2 years of Python experience improving speed by 55%.",
+                "needs_user_info": False,
+                "follow_up_question": "",
+            }
+            at.run()
+            self.assertFalse(at.exception)
+            self.assertTrue(any("55%" in w.value for w in at.warning))
+            flagged_btn = [b for b in at.button if b.label == "Approve & Apply Flagged Change"][0]
+            self.assertTrue(flagged_btn.disabled)
+
+            # Confirm review checkbox -> button becomes enabled and applies edit
+            at.checkbox[0].check().run()
+            flagged_btn = [b for b in at.button if b.label == "Approve & Apply Flagged Change"][0]
+            self.assertFalse(flagged_btn.disabled)
+            flagged_btn.click().run()
+            self.assertIn("55%", at.session_state["resume_state"]["working_resume"])
 
 
 if __name__ == "__main__":

@@ -132,7 +132,20 @@ def _insert_or_replace_section(
     while insert_idx > header_idx + 1 and not lines[insert_idx - 1].strip():
         insert_idx -= 1
 
-    new_lines = lines[:insert_idx] + cleaned_proposed.splitlines() + lines[insert_idx:]
+    existing_section_lines = {
+        line.strip().lower() for line in lines[header_idx + 1 : insert_idx] if line.strip()
+    }
+    lines_to_add = [
+        line
+        for line in cleaned_proposed.splitlines()
+        if line.strip() and line.strip().lower() not in existing_section_lines
+    ]
+    if not lines_to_add:
+        raise ResumeEditError(
+            f"The proposed addition is already present in '{target_section}'."
+        )
+
+    new_lines = lines[:insert_idx] + lines_to_add + lines[insert_idx:]
     return "\n".join(new_lines)
 
 
@@ -185,11 +198,25 @@ def apply_text_edit(
     )
 
 
-def accept_pending_suggestion(state: dict[str, Any]) -> dict[str, Any]:
+def accept_pending_suggestion(
+    state: dict[str, Any],
+    *,
+    allow_flagged: bool = False,
+) -> dict[str, Any]:
     """Apply the currently pending suggestion to the working resume and record undo history."""
     pending = state.get("pending_suggestion")
     if not isinstance(pending, dict):
         raise ResumeEditError("There is no pending suggestion to accept.")
+
+    validation = pending.get("validation")
+    if (
+        isinstance(validation, dict)
+        and validation.get("status") == "flagged"
+        and not allow_flagged
+    ):
+        raise ResumeEditError(
+            "This suggestion has flagged review warnings. Please review and confirm before accepting."
+        )
 
     section = str(pending.get("target_section") or "General")
     original_text = str(pending.get("original_text") or "")
