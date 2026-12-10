@@ -611,68 +611,6 @@ def _handle_chat_submission(
     return None
 
 
-def _render_assistant_section(
-    resume_state: dict[str, Any],
-    job_description: str,
-    analysis_results: dict[str, Any],
-) -> None:
-    """Section 2: Analysis-aware intro, clickable suggestions, and interactive chatbot."""
-    st.divider()
-    st.header("2. AI Resume Improvement Assistant")
-
-    st.info(build_analysis_intro_message(analysis_results))
-
-    suggestions = build_proactive_suggestions(analysis_results)
-    if suggestions:
-        st.markdown("**Suggested Actions Based on Your Analysis**")
-        cols = st.columns(min(3, len(suggestions)))
-        for idx, item in enumerate(suggestions):
-            with cols[idx % len(cols)]:
-                if st.button(
-                    item["label"],
-                    key=f"proactive_btn_{idx}",
-                    width="stretch",
-                ):
-                    err = _handle_chat_submission(
-                        resume_state,
-                        job_description,
-                        item["prompt"],
-                        analysis_results,
-                    )
-                    if err:
-                        st.error(err)
-                    else:
-                        st.rerun()
-
-    with st.container(height=360, border=True):
-        if not resume_state["chat_history"]:
-            with st.chat_message("assistant"):
-                st.write(
-                    "Ask me what to improve based on your analysis, tell me about relevant experience "
-                    "not yet listed on your resume, or click one of the suggested actions above."
-                )
-        else:
-            for msg in resume_state["chat_history"]:
-                with st.chat_message(msg["role"]):
-                    st.markdown(msg["content"])
-
-    st.markdown("**Need more changes? Ask AI**")
-    prompt = st.chat_input(
-        "Ask about your analysis or request an edit (e.g., 'Improve my summary', 'Make it shorter', 'Accept this change')..."
-    )
-    if prompt is not None:
-        chat_error = _handle_chat_submission(
-            resume_state,
-            job_description,
-            prompt,
-            analysis_results,
-        )
-        if chat_error:
-            st.error(chat_error)
-        else:
-            st.rerun()
-
-
 def _ensure_pending_validation(
     resume_state: dict[str, Any],
     pending: dict[str, Any],
@@ -705,20 +643,14 @@ def _ensure_pending_validation(
     return report
 
 
-def _render_suggested_changes_section(
+def _render_inline_pending_suggestion(
     resume_state: dict[str, Any],
     job_description: str,
     analysis_results: dict[str, Any],
 ) -> None:
-    """Section 3: Original vs proposed wording, validation flags, and Accept / Reject / Revise."""
-    st.divider()
-    st.header("3. Suggested Resume Changes")
-
+    """Render Before/After comparison, validation gate, and Accept/Reject/Revise next to AI reply."""
     pending = resume_state.get("pending_suggestion")
     if not isinstance(pending, dict):
-        st.info(
-            "No pending edit right now. Click a suggested action or chat with the assistant above to generate a revision."
-        )
         return
 
     validation = _ensure_pending_validation(resume_state, pending)
@@ -729,8 +661,9 @@ def _render_suggested_changes_section(
         edit_category = pending.get("edit_category", "improve_existing")
         category_label = EDIT_CATEGORY_LABELS.get(edit_category, "Improving Existing Experience")
 
-        st.markdown(f"**Target Section:** {target_section}  ·  **Change Type:** {category_label}")
-        st.markdown(f"**Why this is suggested:** {pending.get('explanation', '')}")
+        st.markdown(
+            f"**Suggested Resume Change — {target_section}**  ·  *{category_label}*"
+        )
 
         if is_flagged:
             flag_lines = "\n".join(
@@ -753,10 +686,10 @@ def _render_suggested_changes_section(
 
         orig_col, prop_col = st.columns(2)
         with orig_col:
-            st.caption("Original Wording")
+            st.caption("Before (Current Wording)")
             st.text(pending.get("original_text") or "(New section insertion)")
         with prop_col:
-            st.caption("Proposed Wording")
+            st.caption("After (Proposed Wording)")
             st.text(pending.get("proposed_text", ""))
 
         btn_accept, btn_reject = st.columns(2)
@@ -825,6 +758,99 @@ def _render_suggested_changes_section(
                         st.error(err)
                     else:
                         st.rerun()
+
+
+def _render_assistant_section(
+    resume_state: dict[str, Any],
+    job_description: str,
+    analysis_results: dict[str, Any],
+) -> None:
+    """Section 2: Dedicated chatbot container with chronological history and inline chat_input."""
+    st.divider()
+    st.header("2. Need more changes? Ask AI")
+
+    with st.container(border=True):
+        st.info(build_analysis_intro_message(analysis_results))
+
+        suggestions = build_proactive_suggestions(analysis_results)
+        if suggestions:
+            st.markdown("**Suggested Actions Based on Your Analysis**")
+            cols = st.columns(min(3, len(suggestions)))
+            for idx, item in enumerate(suggestions):
+                with cols[idx % len(cols)]:
+                    if st.button(
+                        item["label"],
+                        key=f"proactive_btn_{idx}",
+                        width="stretch",
+                    ):
+                        err = _handle_chat_submission(
+                            resume_state,
+                            job_description,
+                            item["prompt"],
+                            analysis_results,
+                        )
+                        if err:
+                            st.error(err)
+                        else:
+                            st.rerun()
+
+        # Scrollable conversation area keeping user & assistant messages in chronological order
+        with st.container(height=450, border=True):
+            has_pending = isinstance(resume_state.get("pending_suggestion"), dict)
+            if not resume_state["chat_history"]:
+                with st.chat_message("assistant"):
+                    st.write(
+                        "Ask me what to improve based on your analysis, tell me about relevant experience "
+                        "not yet listed on your resume, or click one of the suggested actions above."
+                    )
+                    if has_pending:
+                        _render_inline_pending_suggestion(
+                            resume_state,
+                            job_description,
+                            analysis_results,
+                        )
+            else:
+                last_assistant_idx = max(
+                    (
+                        idx
+                        for idx, msg in enumerate(resume_state["chat_history"])
+                        if msg.get("role") == "assistant"
+                    ),
+                    default=-1,
+                )
+                for idx, msg in enumerate(resume_state["chat_history"]):
+                    with st.chat_message(msg["role"]):
+                        st.markdown(msg["content"])
+                        if has_pending and idx == last_assistant_idx:
+                            _render_inline_pending_suggestion(
+                                resume_state,
+                                job_description,
+                                analysis_results,
+                            )
+                if has_pending and last_assistant_idx == -1:
+                    with st.chat_message("assistant"):
+                        _render_inline_pending_suggestion(
+                            resume_state,
+                            job_description,
+                            analysis_results,
+                        )
+
+        # Inline chat_input inside the dedicated chatbot container (not pinned to page bottom)
+        prompt = st.chat_input(
+            "Ask about your analysis or request an edit (e.g., 'Improve my summary', 'Make it shorter', 'Accept this change')...",
+            key="resume_assistant_chat_input",
+        )
+        if prompt is not None:
+            chat_error = _handle_chat_submission(
+                resume_state,
+                job_description,
+                prompt,
+                analysis_results,
+            )
+            if chat_error:
+                st.error(chat_error)
+            else:
+                st.rerun()
 
 
 def _render_highlighted_working_resume(
@@ -974,7 +1000,7 @@ def _render_updated_preview_section(
     st.divider()
     header_col, undo_col = st.columns([3, 1])
     with header_col:
-        st.header("4. Updated Resume Preview & Export")
+        st.header("3. Updated Resume Preview & Export")
     with undo_col:
         st.write("")
         if st.button(
@@ -1237,13 +1263,10 @@ def main() -> None:
         # Section 1: Resume Analysis (Redesigned Visuals + Detailed Text Analysis)
         _render_results(active_analysis)
 
-        # Section 2: AI Resume Improvement Assistant
+        # Section 2: Need more changes? Ask AI (Chatbot + Inline Suggestions & Accept/Reject)
         _render_assistant_section(resume_state, job_description, active_analysis)
 
-        # Section 3: Suggested Resume Changes (with Validation Gate)
-        _render_suggested_changes_section(resume_state, job_description, active_analysis)
-
-        # Section 4: Updated Resume Preview, Side-by-Side Comparison, DOCX/PDF Export & Reanalysis
+        # Section 3: Updated Resume Preview, Side-by-Side Comparison, DOCX/PDF Export & Reanalysis
         _render_updated_preview_section(resume_state, job_description, active_analysis)
 
 

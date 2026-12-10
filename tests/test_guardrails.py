@@ -225,13 +225,93 @@ class OutOfScopeStatePreservationTests(unittest.TestCase):
             at.text_area[0].input(SAMPLE_JD).run()
             [b for b in at.button if b.label == "Analyze Resume"][0].click().run()
 
-            self.assertTrue(any("Need more changes? Ask AI" in m.value for m in at.markdown))
+            self.assertTrue(any("Need more changes? Ask AI" in h.value for h in at.header))
             at.chat_input[0].set_value("Tell me a joke.").run()
 
             self.assertFalse(at.exception)
             self.assertEqual(len(at.error), 0)
             assistant_msgs = [m.markdown[0].value for m in at.chat_message if m.markdown]
             self.assertIn(OUT_OF_SCOPE_RESPONSE, assistant_msgs)
+
+    def test_multi_turn_chat_ordering_inline_input_and_no_duplicates_on_rerun(self) -> None:
+        upload = _InMemoryUpload("jordan.docx", test_phase1._build_synthetic_docx_bytes())
+        mock_analysis = validate_analysis_payload(test_phase1.LLMServiceTests()._sample_valid_payload())
+
+        turn1_reply = {
+            "response_type": "answer",
+            "edit_category": "none",
+            "target_section": "None",
+            "explanation": "Turn 1 answer: highlight your SQL and Python experience.",
+            "original_text": "",
+            "proposed_text": "",
+            "needs_user_info": False,
+            "follow_up_question": "",
+            "validation": {"status": "passed", "flags": []},
+        }
+        turn2_reply = {
+            "response_type": "edit_proposal",
+            "edit_category": "improve_existing",
+            "target_section": "Professional Summary",
+            "explanation": "Turn 2 answer: refined your summary.",
+            "original_text": "Software Engineer with 2 years of Python experience.",
+            "proposed_text": "Backend Engineer with 2 years of Python and SQL experience.",
+            "needs_user_info": False,
+            "follow_up_question": "",
+            "validation": {"status": "passed", "flags": []},
+        }
+
+        with patch("streamlit.file_uploader", return_value=upload), patch(
+            "services.llm_service.analyze_resume", return_value=mock_analysis
+        ), patch(
+            "services.resume_chatbot_service.generate_resume_edit_response",
+            side_effect=[turn1_reply, turn2_reply],
+        ):
+            at = AppTest.from_file("app.py", default_timeout=30).run()
+            at.text_area[0].input(SAMPLE_JD).run()
+            [b for b in at.button if b.label == "Analyze Resume"][0].click().run()
+
+            # chat_input must be inline inside main (associated with the chatbot section, not floating bottom)
+            self.assertEqual(len(at.main.chat_input), 1)
+
+            # Consecutive Turn 1: Resume question
+            at.chat_input[0].set_value("What should I improve based on my analysis?").run()
+            self.assertFalse(at.exception)
+            self.assertEqual([m.name for m in at.chat_message], ["user", "assistant"])
+
+            # Consecutive Turn 2: Resume edit proposal (keeps Accept/Reject inline next to AI response)
+            at.chat_input[0].set_value("Improve my professional summary.").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(
+                [m.name for m in at.chat_message],
+                ["user", "assistant", "user", "assistant"],
+            )
+            self.assertTrue(any(b.label == "Accept Change" for b in at.button))
+
+            # Consecutive Turn 3: Out-of-scope message handled inline at end of conversation
+            at.chat_input[0].set_value("Who is the president of the USA?").run()
+            self.assertFalse(at.exception)
+            self.assertEqual(
+                [m.name for m in at.chat_message],
+                ["user", "assistant", "user", "assistant", "user", "assistant"],
+            )
+            rendered_contents = [
+                m.markdown[0].value for m in at.chat_message if m.markdown
+            ]
+            self.assertEqual(
+                rendered_contents,
+                [
+                    "What should I improve based on my analysis?",
+                    "Turn 1 answer: highlight your SQL and Python experience.",
+                    "Improve my professional summary.",
+                    "Turn 2 answer: refined your summary.",
+                    "Who is the president of the USA?",
+                    OUT_OF_SCOPE_RESPONSE,
+                ],
+            )
+
+            # Subsequent rerun must NOT duplicate messages
+            at.run()
+            self.assertEqual(len(at.chat_message), 6)
 
 
 if __name__ == "__main__":
