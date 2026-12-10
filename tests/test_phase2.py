@@ -24,6 +24,7 @@ from services.resume_state import (
     ResumeEditError,
     accept_pending_suggestion,
     create_resume_state,
+    get_latest_changes_by_section,
     invalidate_analysis_on_jd_change,
     reject_pending_suggestion,
     undo_last_change,
@@ -416,6 +417,146 @@ class Phase2SessionLifecycleAndUITests(unittest.TestCase):
             self.assertIsNone(at.session_state["active_result_key"])
             self.assertEqual(len(at.chat_input), 0)
             self.assertTrue(len(at.warning) >= 1)
+
+    def test_multiple_technical_skills_edits_replace_without_duplication_and_persist_across_reruns(self) -> None:
+        import docx as _docx
+        import io as _io
+
+        doc = _docx.Document()
+        doc.add_paragraph("Jordan Taylor")
+        doc.add_paragraph("Professional Summary")
+        doc.add_paragraph("Software engineer with 2 years of Python and SQL experience.")
+        doc.add_paragraph("Technical Skills")
+        doc.add_paragraph("Python, SQL, REST APIs, Git")
+        doc.add_paragraph("Work Experience")
+        doc.add_paragraph("Backend Developer at Acme Corp (2024-2026)")
+        doc.add_paragraph("- Built FastAPI services and PostgreSQL pipelines.")
+        buf = _io.BytesIO()
+        doc.save(buf)
+
+        upload = _InMemoryUpload("jordan_full.docx", buf.getvalue())
+        mock_analysis = validate_analysis_payload(test_phase1.LLMServiceTests()._sample_valid_payload())
+
+        with patch("streamlit.file_uploader", return_value=upload), patch(
+            "services.llm_service.analyze_resume", return_value=mock_analysis
+        ):
+            at = AppTest.from_file("app.py", default_timeout=30).run()
+            at.text_area[0].input(SAMPLE_JD).run()
+            [b for b in at.button if b.label == "Analyze Resume"][0].click().run()
+            self.assertFalse(at.exception)
+
+            initial_original = at.session_state["resume_state"]["original_resume"]
+
+            # Edit 1 on Technical Skills
+            at.session_state["resume_state"]["pending_suggestion"] = {
+                "response_type": "edit_proposal",
+                "edit_category": "improve_existing",
+                "target_section": "Technical Skills",
+                "explanation": "Grouped Technical Skills for clarity.",
+                "original_text": "Python, SQL, REST APIs, Git",
+                "proposed_text": "Languages: Python, SQL | APIs & Tools: REST APIs, Git",
+                "needs_user_info": False,
+                "follow_up_question": "",
+            }
+            at.run()
+            [b for b in at.button if b.label == "Accept Change"][0].click().run()
+            self.assertFalse(at.exception)
+
+            draft_after_edit1 = at.session_state["resume_state"]["working_resume"]
+            self.assertIn("Languages: Python, SQL | APIs & Tools: REST APIs, Git", draft_after_edit1)
+            self.assertNotIn("Python, SQL, REST APIs, Git", draft_after_edit1)
+
+            # Edit 2 on Technical Skills (section-level rewrite with original_text="" & repeated header)
+            # Must REPLACE Edit 1 in Technical Skills rather than duplicating content or headers.
+            at.session_state["resume_state"]["pending_suggestion"] = {
+                "response_type": "edit_proposal",
+                "edit_category": "improve_existing",
+                "target_section": "Technical Skills",
+                "explanation": "Added verified FastAPI and PostgreSQL from Work Experience.",
+                "original_text": "",
+                "proposed_text": (
+                    "Technical Skills\n"
+                    "Languages: Python, SQL | Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git"
+                ),
+                "needs_user_info": False,
+                "follow_up_question": "",
+            }
+            at.run()
+            [b for b in at.button if b.label == "Accept Change"][0].click().run()
+            self.assertFalse(at.exception)
+
+            draft_after_edit2 = at.session_state["resume_state"]["working_resume"]
+            self.assertIn(
+                "Languages: Python, SQL | Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git",
+                draft_after_edit2,
+            )
+            self.assertNotIn("APIs & Tools: REST APIs, Git", draft_after_edit2)
+            self.assertEqual(draft_after_edit2.count("Technical Skills"), 1)
+            # Other sections preserved intact
+            self.assertIn("Backend Developer at Acme Corp (2024-2026)", draft_after_edit2)
+            self.assertIn("Software engineer with 2 years of Python and SQL experience.", draft_after_edit2)
+            # Original uploaded resume never modified
+            self.assertEqual(at.session_state["resume_state"]["original_resume"], initial_original)
+
+            # Verify preview text widgets and visual UPDATED badge reflect Edit 2
+            preview_texts = "\n".join(t.value for t in at.text)
+            self.assertIn("Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git", preview_texts)
+            self.assertNotIn("APIs & Tools: REST APIs, Git", preview_texts)
+            self.assertTrue(any("UPDATED" in m.value for m in at.markdown))
+
+            # Latest changes per section keeps only 1 active Technical Skills summary card
+            latest = get_latest_changes_by_section(
+                at.session_state["resume_state"]["accepted_changes"]
+            )
+            self.assertEqual(len(latest), 1)
+            self.assertEqual(latest[0]["section"], "Technical Skills")
+
+            # Rerun persistence check (e.g., switching preview radio mode triggers rerun)
+            at.radio[0].set_value("Compare Original vs Edited").run()
+            self.assertFalse(at.exception)
+            self.assertIn(
+                "Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git",
+                at.session_state["resume_state"]["working_resume"],
+            )
+            self.assertEqual(at.session_state["resume_state"]["original_resume"], initial_original)
+
+            # Subsequent chatbot request receives the latest Edit 2 working_resume
+            mock_client = MagicMock()
+            mock_client.responses.create.return_value = SimpleNamespace(
+                output_text=json.dumps(
+                    {
+                        "response_type": "answer",
+                        "edit_category": "none",
+                        "target_section": "Technical Skills",
+                        "explanation": "Your Technical Skills already highlight FastAPI and PostgreSQL.",
+                        "original_text": "",
+                        "proposed_text": "",
+                        "needs_user_info": False,
+                        "follow_up_question": "",
+                    }
+                )
+            )
+            generate_resume_edit_response(
+                original_resume=at.session_state["resume_state"]["original_resume"],
+                working_resume=at.session_state["resume_state"]["working_resume"],
+                job_description=SAMPLE_JD,
+                chat_history=at.session_state["resume_state"]["chat_history"],
+                pending_suggestion=None,
+                user_message="Check my skills again.",
+                analysis_results=mock_analysis,
+                client=mock_client,
+            )
+            prompt_sent = mock_client.responses.create.call_args.kwargs["input"]
+            self.assertIn("Frameworks & Tools: FastAPI, PostgreSQL, REST APIs, Git", prompt_sent)
+
+            # Undo 2 -> restores Edit 1; Undo 1 -> restores Original
+            [b for b in at.button if b.label == "Undo Last Change"][0].click().run()
+            self.assertIn(
+                "Languages: Python, SQL | APIs & Tools: REST APIs, Git",
+                at.session_state["resume_state"]["working_resume"],
+            )
+            [b for b in at.button if b.label == "Undo Last Change"][0].click().run()
+            self.assertEqual(at.session_state["resume_state"]["working_resume"], initial_original)
 
 
 if __name__ == "__main__":

@@ -54,43 +54,85 @@ _SECTION_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _insert_into_section(working_resume: str, target_section: str, proposed: str) -> str:
-    """Append newly confirmed content into the target section or create the section cleanly."""
-    lines = working_resume.splitlines()
+def _find_section_bounds(lines: list[str], target_section: str) -> tuple[int, int] | None:
+    """Return (header_idx, section_end_idx) for target_section in lines, or None."""
     aliases = _SECTION_HEADER_ALIASES.get(target_section, ())
+    if not aliases:
+        return None
 
+    header_re = re.compile(rf"^\s*(?:{'|'.join(aliases)})\s*:?\s*$", re.IGNORECASE)
     header_idx: int | None = None
-    if aliases:
-        header_re = re.compile(rf"^\s*(?:{'|'.join(aliases)})\s*:?\s*$", re.IGNORECASE)
-        for idx, line in enumerate(lines):
-            if header_re.match(line):
-                header_idx = idx
-                break
+    for idx, line in enumerate(lines):
+        if header_re.match(line):
+            header_idx = idx
+            break
 
     if header_idx is None:
+        return None
+
+    all_aliases = [pat for pats in _SECTION_HEADER_ALIASES.values() for pat in pats]
+    any_header_re = re.compile(rf"^\s*(?:{'|'.join(all_aliases)})\s*:?\s*$", re.IGNORECASE)
+
+    end_idx = len(lines)
+    for idx in range(header_idx + 1, len(lines)):
+        if any_header_re.match(lines[idx]):
+            end_idx = idx
+            break
+
+    return header_idx, end_idx
+
+
+def _strip_leading_section_header(text: str, target_section: str) -> str:
+    """Remove a leading section header from text if it repeats target_section."""
+    aliases = _SECTION_HEADER_ALIASES.get(target_section, ())
+    if not aliases:
+        return text
+    lines = text.splitlines()
+    if not lines:
+        return text
+    header_re = re.compile(rf"^\s*(?:{'|'.join(aliases)})\s*:?\s*$", re.IGNORECASE)
+    if header_re.match(lines[0]):
+        return "\n".join(lines[1:]).strip()
+    return text
+
+
+def _insert_or_replace_section(
+    working_resume: str,
+    target_section: str,
+    proposed: str,
+    *,
+    replace_section: bool = False,
+) -> str:
+    """Insert into or replace the body of target_section cleanly without duplicating headers."""
+    lines = working_resume.splitlines()
+    bounds = _find_section_bounds(lines, target_section)
+    cleaned_proposed = _strip_leading_section_header(proposed, target_section)
+
+    if bounds is None:
         if target_section == "Professional Summary":
-            return f"Professional Summary\n{proposed}\n\n{working_resume}"
+            return f"Professional Summary\n{cleaned_proposed}\n\n{working_resume}"
         if target_section in _SECTION_HEADER_ALIASES:
-            return f"{working_resume.rstrip()}\n\n{target_section}\n{proposed}"
+            return f"{working_resume.rstrip()}\n\n{target_section}\n{cleaned_proposed}"
         raise ResumeEditError(
             f"Missing original excerpt for section '{target_section}'. Cannot apply edit safely."
         )
 
-    # Find the next known section header after header_idx to insert at the end of this section.
-    all_aliases = [pat for pats in _SECTION_HEADER_ALIASES.values() for pat in pats]
-    any_header_re = re.compile(rf"^\s*(?:{'|'.join(all_aliases)})\s*:?\s*$", re.IGNORECASE)
+    header_idx, end_idx = bounds
 
-    insert_idx = len(lines)
-    for idx in range(header_idx + 1, len(lines)):
-        if any_header_re.match(lines[idx]):
-            insert_idx = idx
-            break
+    if replace_section:
+        # Preserve one blank separator before the next section if one existed.
+        had_trailing_blank = end_idx < len(lines) and end_idx > header_idx + 1 and not lines[end_idx - 1].strip()
+        replacement_lines = cleaned_proposed.splitlines()
+        if had_trailing_blank:
+            replacement_lines.append("")
+        new_lines = lines[: header_idx + 1] + replacement_lines + lines[end_idx:]
+        return "\n".join(new_lines)
 
-    # Step back over trailing blank lines before the next section header.
+    insert_idx = end_idx
     while insert_idx > header_idx + 1 and not lines[insert_idx - 1].strip():
         insert_idx -= 1
 
-    new_lines = lines[:insert_idx] + proposed.splitlines() + lines[insert_idx:]
+    new_lines = lines[:insert_idx] + cleaned_proposed.splitlines() + lines[insert_idx:]
     return "\n".join(new_lines)
 
 
@@ -99,8 +141,10 @@ def apply_text_edit(
     target_section: str,
     original_text: str,
     proposed_text: str,
+    *,
+    edit_category: str = "improve_existing",
 ) -> str:
-    """Apply a validated replacement or section-insertion edit to the working resume draft."""
+    """Apply a validated replacement or section-level edit to the working resume draft."""
     if not isinstance(working_resume, str) or not working_resume.strip():
         raise ResumeEditError("No working resume draft is loaded.")
 
@@ -110,6 +154,11 @@ def apply_text_edit(
 
     orig = (original_text or "").strip()
     if orig:
+        # Avoid duplicating the section header if original_text was only the body under a header.
+        orig_without_header = _strip_leading_section_header(orig, target_section)
+        if orig_without_header == orig:
+            proposed = _strip_leading_section_header(proposed, target_section) or proposed
+
         if orig == proposed:
             raise ResumeEditError("Proposed text is identical to the current resume text.")
         if orig in working_resume:
@@ -125,7 +174,15 @@ def apply_text_edit(
             "Ask the assistant to regenerate the edit against the current draft."
         )
 
-    return _insert_into_section(working_resume, target_section, proposed)
+    should_replace_section = (
+        edit_category == "improve_existing" and target_section in _SECTION_HEADER_ALIASES
+    )
+    return _insert_or_replace_section(
+        working_resume,
+        target_section,
+        proposed,
+        replace_section=should_replace_section,
+    )
 
 
 def accept_pending_suggestion(state: dict[str, Any]) -> dict[str, Any]:
@@ -145,6 +202,7 @@ def accept_pending_suggestion(state: dict[str, Any]) -> dict[str, Any]:
         section,
         original_text,
         proposed_text,
+        edit_category=edit_category,
     )
 
     state["version_history"].append(
@@ -194,6 +252,65 @@ def undo_last_change(state: dict[str, Any]) -> dict[str, Any] | None:
 
     accepted = state.get("accepted_changes") or []
     return accepted.pop() if accepted else None
+
+
+def get_latest_changes_by_section(accepted_changes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return only the most recent accepted change per section (preserving order of latest edit)."""
+    latest_by_section: dict[str, dict[str, Any]] = {}
+    for change in accepted_changes:
+        section = str(change.get("section") or "General")
+        if section in latest_by_section:
+            del latest_by_section[section]
+        latest_by_section[section] = change
+    return list(latest_by_section.values())
+
+
+def split_resume_into_sections(resume_text: str) -> list[dict[str, str]]:
+    """Split resume text into titled blocks so updated sections can be highlighted in preview."""
+    lines = resume_text.splitlines()
+    header_patterns: list[tuple[str, re.Pattern[str]]] = [
+        (
+            section_name,
+            re.compile(rf"^\s*(?:{'|'.join(aliases)})\s*:?\s*$", re.IGNORECASE),
+        )
+        for section_name, aliases in _SECTION_HEADER_ALIASES.items()
+    ]
+
+    blocks: list[dict[str, str]] = []
+    current_title = "Header"
+    current_lines: list[str] = []
+
+    for line in lines:
+        matched_section: str | None = None
+        for section_name, pattern in header_patterns:
+            if pattern.match(line):
+                matched_section = section_name
+                break
+
+        if matched_section is not None:
+            if current_lines:
+                blocks.append(
+                    {
+                        "section": current_title,
+                        "heading": "" if current_title == "Header" else current_title,
+                        "content": "\n".join(current_lines).strip(),
+                    }
+                )
+            current_title = matched_section
+            current_lines = []
+        else:
+            current_lines.append(line)
+
+    if current_lines or current_title != "Header":
+        blocks.append(
+            {
+                "section": current_title,
+                "heading": "" if current_title == "Header" else current_title,
+                "content": "\n".join(current_lines).strip(),
+            }
+        )
+
+    return [b for b in blocks if b["heading"] or b["content"]]
 
 
 def invalidate_analysis_on_jd_change(

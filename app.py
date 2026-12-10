@@ -22,8 +22,10 @@ from services.resume_state import (
     ResumeEditError,
     accept_pending_suggestion,
     create_resume_state,
+    get_latest_changes_by_section,
     invalidate_analysis_on_jd_change,
     reject_pending_suggestion,
+    split_resume_into_sections,
     undo_last_change,
 )
 from utils.document_parser import DocumentParseError, extract_resume_text
@@ -663,6 +665,46 @@ def _render_suggested_changes_section(
                         st.rerun()
 
 
+def _render_highlighted_working_resume(
+    working_resume: str,
+    updated_sections: list[str],
+    latest_changes: list[dict[str, Any]],
+) -> None:
+    """Render the working resume with clear visual badges on updated sections."""
+    updated_set = set(updated_sections)
+    latest_snippets = [
+        str(change.get("proposed_text") or "").strip()
+        for change in latest_changes
+        if str(change.get("proposed_text") or "").strip()
+    ]
+    blocks = split_resume_into_sections(working_resume)
+
+    if not blocks:
+        st.text(working_resume)
+        return
+
+    for block in blocks:
+        section_name = block["section"]
+        heading = block["heading"]
+        content = block["content"]
+        is_updated = section_name in updated_set or any(
+            snippet in content for snippet in latest_snippets
+        )
+
+        if is_updated:
+            with st.container(border=True):
+                if heading:
+                    st.markdown(f"**{heading}** :green-badge[UPDATED]")
+                else:
+                    st.markdown(":green-badge[UPDATED]")
+                st.text(content)
+        else:
+            if heading:
+                st.markdown(f"**{heading}**")
+            if content:
+                st.text(content)
+
+
 def _render_updated_preview_section(resume_state: dict[str, Any]) -> None:
     """Section 4: Current working resume preview, accepted modifications, and Undo Last Change."""
     st.divider()
@@ -692,6 +734,7 @@ def _render_updated_preview_section(resume_state: dict[str, Any]) -> None:
 
     updated_sections = resume_state.get("updated_sections") or []
     accepted_changes = resume_state.get("accepted_changes") or []
+    latest_changes = get_latest_changes_by_section(accepted_changes)
 
     stat_col1, stat_col2 = st.columns(2)
     with stat_col1:
@@ -702,15 +745,20 @@ def _render_updated_preview_section(resume_state: dict[str, Any]) -> None:
             ", ".join(updated_sections) if updated_sections else "None yet",
         )
 
-    if accepted_changes:
+    if latest_changes:
         with st.container(border=True):
-            st.markdown("**Accepted Modifications**")
-            for idx, change in enumerate(accepted_changes, start=1):
+            st.markdown("**Current Accepted Section Updates**")
+            for idx, change in enumerate(latest_changes, start=1):
                 cat_label = EDIT_CATEGORY_LABELS.get(
                     change.get("edit_category", "improve_existing"),
                     "Updated",
                 )
                 st.success(f"{idx}. **{change['section']}** ({cat_label}): {change['proposed_text']}")
+
+        if len(accepted_changes) > len(latest_changes):
+            with st.expander(f"Full Accepted Edit History ({len(accepted_changes)} steps)"):
+                for idx, change in enumerate(accepted_changes, start=1):
+                    st.markdown(f"**{idx}. {change['section']}**: {change['proposed_text']}")
 
     preview_mode = st.radio(
         "Preview Mode",
@@ -720,7 +768,11 @@ def _render_updated_preview_section(resume_state: dict[str, Any]) -> None:
 
     if preview_mode == "Current Working Resume":
         with st.container(height=420, border=True):
-            st.text(resume_state["working_resume"])
+            _render_highlighted_working_resume(
+                resume_state["working_resume"],
+                updated_sections,
+                latest_changes,
+            )
     else:
         orig_col, edit_col = st.columns(2)
         with orig_col:
@@ -730,7 +782,11 @@ def _render_updated_preview_section(resume_state: dict[str, Any]) -> None:
         with edit_col:
             st.caption("Current Working Resume")
             with st.container(height=360, border=True):
-                st.text(resume_state["working_resume"])
+                _render_highlighted_working_resume(
+                    resume_state["working_resume"],
+                    updated_sections,
+                    latest_changes,
+                )
 
         diff_lines = list(
             difflib.unified_diff(

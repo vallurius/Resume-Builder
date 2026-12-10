@@ -457,7 +457,13 @@ def validate_chatbot_response(payload: Any, working_resume: str) -> dict[str, An
                 "Assistant proposed an edit without replacement text. Please rephrase your request."
             )
         try:
-            apply_text_edit(working_resume, target_section, original_text, proposed_text)
+            apply_text_edit(
+                working_resume,
+                target_section,
+                original_text,
+                proposed_text,
+                edit_category=edit_category,
+            )
         except Exception as exc:
             raise LLMServiceError(
                 f"Assistant's edit target could not be matched to your current resume ({exc})."
