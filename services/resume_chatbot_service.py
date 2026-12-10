@@ -277,34 +277,52 @@ def build_proactive_suggestions(analysis: dict[str, Any]) -> list[dict[str, str]
     return suggestions[:6]
 
 
-def _format_conversation_history(history: list[dict[str, str]], max_turns: int = 8) -> str:
-    """Format recent chat messages safely for LLM context."""
+def _format_conversation_history(history: list[dict[str, str]], max_turns: int = 4) -> str:
+    """Format recent chat messages compactly for LLM context."""
     recent = history[-max_turns:] if history else []
     if not recent:
         return "(No prior messages)"
     lines: list[str] = []
     for msg in recent:
         role = "User" if msg.get("role") == "user" else "Assistant"
-        content = sanitize_delimiters(str(msg.get("content") or "").strip(), "CONVERSATION_HISTORY")
+        raw_content = str(msg.get("content") or "").strip()
+        if len(raw_content) > 400:
+            raw_content = raw_content[:400].rstrip() + "..."
+        content = sanitize_delimiters(raw_content, "CONVERSATION_HISTORY")
         if content:
             lines.append(f"{role}: {content}")
     return "\n".join(lines) if lines else "(No prior messages)"
 
 
 def _format_analysis_context(analysis_results: dict[str, Any] | None) -> str:
-    """Serialize Phase 1 analysis findings cleanly for prompt context."""
+    """Serialize compact Phase 1 analysis findings to stay well within Groq TPM limits."""
     if not isinstance(analysis_results, dict) or not analysis_results:
         return "(No Phase 1 analysis provided)"
 
     compact_analysis = {
         "match_score": analysis_results.get("match_score"),
         "fit_level": analysis_results.get("fit_level"),
-        "compatibility_assessment": analysis_results.get("compatibility_assessment"),
-        "matched_skills": analysis_results.get("matched_skills", []),
-        "missing_skills": analysis_results.get("missing_skills", []),
-        "unverified_skills": analysis_results.get("unverified_skills", []),
+        "matched_skills": [
+            item.get("skill")
+            for item in (analysis_results.get("matched_skills") or [])
+            if isinstance(item, dict) and item.get("skill")
+        ],
+        "missing_skills": [
+            item.get("qualification")
+            for item in (analysis_results.get("missing_skills") or [])
+            if isinstance(item, dict) and item.get("qualification")
+        ],
+        "unverified_skills": [
+            item.get("skill")
+            for item in (analysis_results.get("unverified_skills") or [])
+            if isinstance(item, dict) and item.get("skill")
+        ],
         "section_scores": analysis_results.get("section_scores", {}),
-        "recommendations": analysis_results.get("recommendations", []),
+        "recommendations": [
+            f"{item.get('area', '')}: {item.get('recommendation', '')}"
+            for item in (analysis_results.get("recommendations") or [])[:5]
+            if isinstance(item, dict)
+        ],
     }
     return sanitize_delimiters(json.dumps(compact_analysis, ensure_ascii=False), "PHASE1_ANALYSIS")
 
@@ -319,10 +337,25 @@ def build_chatbot_prompt(
     user_message: str,
     analysis_results: dict[str, Any] | None = None,
 ) -> str:
-    """Build a delimited prompt containing resume, JD, Phase 1 analysis, and chat context."""
-    safe_original = sanitize_delimiters(original_resume.strip(), "ORIGINAL_RESUME")
-    safe_working = sanitize_delimiters(working_resume.strip(), "CURRENT_RESUME_DRAFT")
-    safe_jd = sanitize_delimiters(job_description.strip(), "JOB_DESCRIPTION")
+    """Build a delimited, token-efficient prompt for the resume assistant."""
+    orig_clean = original_resume.strip()
+    work_clean = working_resume.strip()
+    jd_clean = job_description.strip()
+    if len(jd_clean) > 4500:
+        jd_clean = jd_clean[:4500].rstrip() + "\n[Job description truncated for token limit]"
+
+    safe_working = sanitize_delimiters(work_clean, "CURRENT_RESUME_DRAFT")
+    if orig_clean == work_clean:
+        safe_original = "(Identical to CURRENT_RESUME_DRAFT — no edits accepted yet.)"
+    elif len(orig_clean) > 3500:
+        safe_original = sanitize_delimiters(
+            orig_clean[:3500].rstrip() + "\n[Original resume truncated for token limit]",
+            "ORIGINAL_RESUME",
+        )
+    else:
+        safe_original = sanitize_delimiters(orig_clean, "ORIGINAL_RESUME")
+
+    safe_jd = sanitize_delimiters(jd_clean, "JOB_DESCRIPTION")
     safe_analysis = _format_analysis_context(analysis_results)
     safe_history = _format_conversation_history(chat_history)
     safe_user = sanitize_delimiters(user_message.strip(), "USER_REQUEST")

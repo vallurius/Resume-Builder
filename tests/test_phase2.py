@@ -265,6 +265,19 @@ class Phase2AnalysisAwareChatbotTests(unittest.TestCase):
         self.assertEqual(detect_local_chat_command("Accept this change."), "accept")
         self.assertEqual(detect_local_chat_command("Undo the last change."), "undo")
 
+        # When working_resume == original_resume, original text is not duplicated in the prompt
+        dedup_prompt = build_chatbot_prompt(
+            original_resume=CANDIDATE_A_RESUME,
+            working_resume=CANDIDATE_A_RESUME,
+            job_description=SAMPLE_JD,
+            chat_history=[],
+            pending_suggestion=None,
+            user_message="Improve summary",
+            analysis_results=self._sample_phase1_analysis(),
+        )
+        self.assertIn("Identical to CURRENT_RESUME_DRAFT", dedup_prompt)
+        self.assertEqual(dedup_prompt.count("Backend Developer at Acme Corp"), 1)
+
         state = create_resume_state("h", CANDIDATE_A_RESUME, SAMPLE_JD)
         # Empty original_text on Work Experience inserts cleanly at end of Work Experience section
         appended = validate_chatbot_response(

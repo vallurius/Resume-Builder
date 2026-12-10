@@ -181,8 +181,16 @@ def _sanitize_delimiters(text: str, tag_name: str) -> str:
 
 def build_analysis_prompt(resume_text: str, job_description: str) -> str:
     """Wrap resume and job description in explicit untrusted-data delimiters."""
-    safe_resume = sanitize_delimiters(resume_text.strip(), "RESUME_DATA")
-    safe_jd = sanitize_delimiters(job_description.strip(), "JOB_DESCRIPTION_DATA")
+    resume_clean = resume_text.strip()
+    if len(resume_clean) > 10000:
+        resume_clean = resume_clean[:10000].rstrip() + "\n[Resume truncated for token budget]"
+
+    jd_clean = job_description.strip()
+    if len(jd_clean) > 5000:
+        jd_clean = jd_clean[:5000].rstrip() + "\n[Job description truncated for token budget]"
+
+    safe_resume = sanitize_delimiters(resume_clean, "RESUME_DATA")
+    safe_jd = sanitize_delimiters(jd_clean, "JOB_DESCRIPTION_DATA")
     return (
         "Analyze the following untrusted resume data against the untrusted job description data.\n\n"
         f"<RESUME_DATA>\n{safe_resume}\n</RESUME_DATA>\n\n"
@@ -552,7 +560,7 @@ def _create_structured_response(
             }
         },
         "temperature": 0.2,
-        "max_output_tokens": 4096,
+        "max_output_tokens": 1600 if is_groq else 4096,
     }
     if is_groq:
         request_kwargs["reasoning"] = {"effort": "low"}
@@ -627,6 +635,13 @@ def invoke_structured_llm(
     except APIError as exc:
         detail = getattr(exc, "message", "")
         status = exc.status_code or "unknown status"
+        if status == 413 or "rate_limit_exceeded" in str(exc) or "Request too large" in detail:
+            raise LLMServiceError(
+                f"{provider_name} token-per-minute limit exceeded (413). "
+                "Your resume/job description exceeded the model's 8,000 TPM free-tier limit, "
+                "or recent requests used up the 60-second window. Wait ~60 seconds, shorten the "
+                "job description, or switch to a higher-limit model/tier."
+            ) from exc
         raise LLMServiceError(
             f"{provider_name} API returned an error ({status}): {detail}"
             if detail
